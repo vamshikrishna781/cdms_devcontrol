@@ -1,0 +1,9 @@
+# Standalone local observability overlay for `dotnet run` + `npm run dev` on host:
+#   docker compose -f docker-compose.observability.yml -f docker-compose.observability.local.yml up -d
+services:
+  prometheus:
+    volumes:
+      - ./observability/prometheus.local.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -1,0 +1,11 @@
+# Local testing override for the full merged stack on http://localhost:8080 (no TLS/root ports)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.local.yml up -d --build
+services:
+  caddy:
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./caddy/Caddyfile.local:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config

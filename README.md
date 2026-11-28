@@ -26,6 +26,43 @@ python3 control-plane/devcontrol.py access add ip_block 203.0.113.5 --reason "Ab
 
 ---
 
+## Local Testing Setup (Before Deploying Online)
+
+Make the helper executable (`chmod +x local-test.sh`) and pick either mode:
+
+### Mode A — Hybrid Local Dev (`dotnet run` + `npm run dev` + Local Grafana/OTel)
+Great when actively coding the frontend or C# API and testing live logs, traces, metrics, and Web Vitals locally:
+
+```bash
+cd server
+cp .env.example .env   # Optional: set DEVCONTROL_ADMIN_KEY matching backend .env
+./local-test.sh obs-up
+```
+
+Then ensure `backend-dotnet/CadetManagementSystem.Api/.env` has:
+```env
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+DEVCONTROL_ADMIN_KEY=change-me-strong-devcontrol-key
+```
+Run `dotnet run` (`http://localhost:5000`) and `npm run dev` (`http://localhost:5173`), then verify everything works:
+```bash
+./local-test.sh smoke http://localhost:5000
+```
+Open Grafana at `http://localhost:3001` (`admin` / `change-me-grafana-password`) -> **DCMS — Full Stack Observability & Web Vitals**, or Prometheus at `http://localhost:9090`. Stop anytime with `./local-test.sh obs-down`.
+
+### Mode B — Full Merged Stack Local Test (Caddy + Nginx + .NET 8 + Grafana Stack)
+Tests the exact production reverse proxy, SPA routing, asset caching headers, rate limits, and observability stack on `http://localhost:8080` (non-root port, no TLS certs needed):
+
+```bash
+cd server
+./local-test.sh stack-up
+./local-test.sh smoke http://localhost:8080
+# Stop when done:
+./local-test.sh stack-down
+```
+
+---
+
 ## Using `server/` as a Separate Repo Right Now (Free Tier)
 
 Right now you are running:

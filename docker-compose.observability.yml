@@ -74,6 +74,10 @@ services:
     networks:
       - dcms-net
 
+networks:
+  dcms-net:
+    driver: bridge
+
 volumes:
   prometheus-data:
   loki-data:

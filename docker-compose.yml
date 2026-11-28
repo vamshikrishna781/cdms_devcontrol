@@ -7,8 +7,8 @@
 services:
   backend:
     build:
-      context: ..
-      dockerfile: server/docker/backend.Dockerfile
+      context: ${APP_REPO_PATH:-..}
+      dockerfile: ${APP_BACKEND_DOCKERFILE:-backend-dotnet/Dockerfile}
     container_name: dcms-backend
     restart: unless-stopped
     environment:
@@ -34,7 +34,7 @@ services:
 
   frontend:
     build:
-      context: ..
+      context: ${APP_REPO_PATH:-..}
       dockerfile: server/docker/frontend.Dockerfile
       args:
         VITE_SUPABASE_URL: ${VITE_SUPABASE_URL}
