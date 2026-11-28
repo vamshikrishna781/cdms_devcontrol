@@ -1,9 +1,25 @@
-# Standalone local observability overlay for `dotnet run` + `npm run dev` on host:
-#   docker compose -f docker-compose.observability.yml -f docker-compose.observability.local.yml up -d
+# Standalone local observability overlay for `dotnet run` + `npm run dev` on host.
+# Stores persistent data in `./.local-data/` (on `/home`) instead of `/var/lib/docker/volumes`.
 services:
   prometheus:
     volumes:
       - ./observability/prometheus.local.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
+      - ./.local-data/prometheus:/prometheus
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  loki:
+    volumes:
+      - ./observability/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - ./.local-data/loki:/loki
+
+  tempo:
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo.yaml:ro
+      - ./.local-data/tempo:/var/tempo
+
+  grafana:
+    volumes:
+      - ./.local-data/grafana:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro

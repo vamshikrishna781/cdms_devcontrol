@@ -6,5 +6,6 @@ grafana-storage/
 prometheus-data/
 loki-data/
 tempo-data/
+.local-data/
 __pycache__/
 *.py[cod]

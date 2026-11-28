@@ -64,6 +64,7 @@ pull_obs_images() {
 case "${CMD}" in
   app-up)
     echo "[LOCAL] Starting Caddy + Nginx Frontend + .NET 8 Backend on http://localhost:8080..."
+    mkdir -p .local-data/{caddy-data,caddy-config}
     pull_image_retry "caddy:2.8-alpine" || true
     docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
     echo "Unified App + API: http://localhost:8080"
@@ -75,6 +76,8 @@ case "${CMD}" in
 
   obs-up)
     echo "[LOCAL] Pulling & starting local Observability stack sequentially..."
+    mkdir -p .local-data/{prometheus,loki,tempo,grafana}
+    chmod -R 777 .local-data
     pull_obs_images
     docker compose -f docker-compose.observability.yml -f docker-compose.observability.local.yml up -d
     echo ""
@@ -89,6 +92,8 @@ case "${CMD}" in
 
   stack-up)
     echo "[LOCAL] Pulling images sequentially & starting full merged stack at http://localhost:8080..."
+    mkdir -p .local-data/{prometheus,loki,tempo,grafana,caddy-data,caddy-config}
+    chmod -R 777 .local-data
     pull_image_retry "caddy:2.8-alpine" || true
     pull_obs_images
     docker compose -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.local.yml up -d --build
