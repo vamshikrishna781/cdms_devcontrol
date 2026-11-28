@@ -997,19 +997,49 @@ class DevControlHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ui/grafana-status":
-            gf_url = os.getenv("GRAFANA_INTERNAL_URL") or "http://host.docker.internal:3001"
-            prom_url = os.getenv("PROMETHEUS_INTERNAL_URL") or "http://host.docker.internal:9090"
-            gf_probe = probe_http(f"{gf_url}/api/health", timeout=2)
-            if not gf_probe["ok"]:
-                gf_probe = probe_http("http://localhost:3001/api/health", timeout=2)
-            prom_probe = probe_http(f"{prom_url}/-/ready", timeout=2)
-            if not prom_probe["ok"]:
-                prom_probe = probe_http("http://localhost:9090/-/ready", timeout=2)
+            gf_candidates = []
+            env_gf = os.getenv("GRAFANA_INTERNAL_URL", "").strip().rstrip("/")
+            if env_gf:
+                gf_candidates.append(env_gf if env_gf.endswith("/api/health") else f"{env_gf}/api/health")
+            gf_candidates.extend([
+                "http://grafana:3000/api/health",
+                "http://host.docker.internal:3001/api/health",
+                "http://localhost:3001/api/health",
+            ])
+            prom_candidates = []
+            env_prom = os.getenv("PROMETHEUS_INTERNAL_URL", "").strip().rstrip("/")
+            if env_prom:
+                prom_candidates.append(env_prom if env_prom.endswith("/-/ready") else f"{env_prom}/-/ready")
+            prom_candidates.extend([
+                "http://prometheus:9090/-/ready",
+                "http://host.docker.internal:9090/-/ready",
+                "http://localhost:9090/-/ready",
+            ])
+
+            gf_probe = {"ok": False, "latency_ms": 0, "url": gf_candidates[-1]}
+            for url in gf_candidates:
+                res = probe_http(url, timeout=1.5)
+                if res["ok"]:
+                    gf_probe = res
+                    break
+
+            prom_probe = {"ok": False, "latency_ms": 0, "url": prom_candidates[-1]}
+            for url in prom_candidates:
+                res = probe_http(url, timeout=1.5)
+                if res["ok"]:
+                    prom_probe = res
+                    break
+
             self._send_json(
                 200,
                 {
                     "grafana_online": gf_probe["ok"],
+                    "grafana_latency_ms": gf_probe.get("latency_ms", 0),
+                    "grafana_probe_url": gf_probe.get("url", ""),
                     "prometheus_online": prom_probe["ok"],
+                    "prometheus_latency_ms": prom_probe.get("latency_ms", 0),
+                    "prometheus_probe_url": prom_probe.get("url", ""),
+                    "checked_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
                     "grafana_public_url": "http://localhost:3001",
                     "prometheus_public_url": "http://localhost:9090",
                     "switch_cmd_grafana_only": "cd server && ./local-test.sh grafana-up",

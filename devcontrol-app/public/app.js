@@ -73,7 +73,7 @@ async function loadActiveTab() {
     else if (currentTab === "flags") await loadFlags();
     else if (currentTab === "firewall") await loadFirewall();
     else if (currentTab === "database") await loadDatabase();
-    else if (currentTab === "grafana") await loadGrafanaStatus();
+    else if (currentTab === "grafana") await loadGrafanaStatus(false);
     else if (currentTab === "security") await loadSecurityInfo();
   } catch (err) {
     if (err.message !== "Unauthorized") {
@@ -378,22 +378,43 @@ async function loadDatabase() {
   el("db-tables-tbody").innerHTML = Object.entries(data.tables || {}).map(([name, count]) => `<tr><td><code>public.${esc(name)}</code></td><td>${count === null ? "-" : esc(count)}</td><td><span class="pill ${count === null ? "pill-warn" : "pill-ok"}">${count === null ? "Missing Table" : "Ready"}</span></td></tr>`).join("");
 }
 
-async function loadGrafanaStatus() {
-  const { data } = await api("/api/ui/grafana-status");
+async function loadGrafanaStatus(forceReload = false) {
+  const checkBtn = el("check-grafana-btn");
+  const refreshBtn = el("refresh-now-btn");
   const box = el("grafana-status-box");
   const embedCard = el("grafana-embed-card");
-  box.innerHTML = `
-    <div class="uptime-row"><span>Backup Grafana UI (<code>${esc(data.grafana_public_url)}</code>)</span><span class="pill ${data.grafana_online ? "pill-ok" : "pill-warn"}">${data.grafana_online ? "Online" : "Stopped"}</span></div>
-    <div class="uptime-row"><span>Backup Prometheus UI (<code>${esc(data.prometheus_public_url)}</code>)</span><span class="pill ${data.prometheus_online ? "pill-ok" : "pill-warn"}">${data.prometheus_online ? "Online" : "Stopped"}</span></div>
-    <div class="uptime-row"><span>Run BOTH Custom DevControl + Grafana at once:</span><code>${esc(data.switch_cmd_both)}</code></div>
-    <div class="uptime-row"><span>Switch to Grafana stack only:</span><code>${esc(data.switch_cmd_grafana_only)}</code></div>
-  `;
-  if (data.grafana_online) {
-    embedCard.classList.remove("hidden");
-    const iframe = el("grafana-iframe");
-    if (!iframe.src) iframe.src = data.grafana_public_url;
-  } else {
-    embedCard.classList.add("hidden");
+  if (checkBtn) { checkBtn.disabled = true; checkBtn.textContent = "Checking..."; }
+  if (refreshBtn && currentTab === "grafana") { refreshBtn.disabled = true; refreshBtn.textContent = "Refreshing..."; }
+  try {
+    const { ok, data } = await api("/api/ui/grafana-status");
+    if (!ok) {
+      showAlert(data.error || "Failed to check Grafana/Prometheus status");
+      return;
+    }
+    const host = window.location.hostname || "localhost";
+    const proto = window.location.protocol === "https:" ? "https:" : "http:";
+    const grafanaUrl = `${proto}//${host}:3001`;
+    const promUrl = `${proto}//${host}:9090`;
+    if (el("open-grafana-link")) el("open-grafana-link").href = grafanaUrl;
+    if (el("open-prometheus-link")) el("open-prometheus-link").href = promUrl;
+
+    box.innerHTML = `
+      <div class="uptime-row"><span>Backup Grafana UI (<code>${esc(grafanaUrl)}</code>)</span><span class="pill ${data.grafana_online ? "pill-ok" : "pill-warn"}">${data.grafana_online ? `Online (${esc(data.grafana_latency_ms || 0)} ms)` : "Stopped"}</span></div>
+      <div class="uptime-row"><span>Backup Prometheus UI (<code>${esc(promUrl)}</code>)</span><span class="pill ${data.prometheus_online ? "pill-ok" : "pill-warn"}">${data.prometheus_online ? `Online (${esc(data.prometheus_latency_ms || 0)} ms)` : "Stopped"}</span></div>
+      <div class="uptime-row"><span>Run BOTH Custom DevControl + Grafana at once:</span><code>${esc(data.switch_cmd_both)}</code></div>
+      <div class="uptime-row"><span>Switch to Grafana stack only:</span><code>${esc(data.switch_cmd_grafana_only)}</code></div>
+      <div class="muted small" style="margin-top:4px;">Last checked: <code>${esc(data.checked_at_utc || "just now")}</code>${data.grafana_online && data.grafana_probe_url ? ` · Target: <code>${esc(data.grafana_probe_url)}</code>` : ""}</div>
+    `;
+    if (data.grafana_online) {
+      embedCard.classList.remove("hidden");
+      const iframe = el("grafana-iframe");
+      if (!iframe.src || forceReload) iframe.src = grafanaUrl;
+    } else {
+      embedCard.classList.add("hidden");
+    }
+  } finally {
+    if (checkBtn) { checkBtn.disabled = false; checkBtn.textContent = "Check Status"; }
+    if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.textContent = "Refresh"; }
   }
 }
 
@@ -471,9 +492,20 @@ async function boot() {
   el("logout-btn").addEventListener("click", async () => { await api("/api/ui/logout", { method: "POST" }); showLogin(); });
   document.querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
   el("quick-grafana-switch").addEventListener("click", () => switchTab("grafana"));
-  el("check-grafana-btn").addEventListener("click", loadGrafanaStatus);
+  el("check-grafana-btn").addEventListener("click", () => loadGrafanaStatus(true));
 
-  el("refresh-now-btn").addEventListener("click", loadActiveTab);
+  el("refresh-now-btn").addEventListener("click", async () => {
+    const btn = el("refresh-now-btn");
+    btn.disabled = true;
+    btn.textContent = "Refreshing...";
+    try {
+      if (currentTab === "grafana") await loadGrafanaStatus(true);
+      else await loadActiveTab();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Refresh";
+    }
+  });
   el("mode-console-btn").addEventListener("click", () => setLogsViewMode("console"));
   el("mode-table-btn").addEventListener("click", () => setLogsViewMode("table"));
   el("logs-apply-btn").addEventListener("click", loadLogs);

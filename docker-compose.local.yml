@@ -10,5 +10,7 @@ services:
       - ./.local-data/caddy-config:/config
 
   devcontrol:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./.local-data/devcontrol:/data
