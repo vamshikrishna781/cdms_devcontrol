@@ -34,3 +34,5 @@ INSERT INTO public.system_feature_flags (key, enabled, description) VALUES
   ('profile_edit_enabled', true, 'Controls cadet profile edits and approval workflows'),
   ('audit_logging_enabled', true, 'Controls recording of audit log entries')
 ON CONFLICT (key) DO NOTHING;
+
+NOTIFY pgrst, 'reload schema';

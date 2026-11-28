@@ -338,10 +338,12 @@ async function loadFlags() {
 
 async function loadFirewall() {
   const { ok, data } = await api("/api/ui/access");
-  if (!ok) {
-    showAlert(data.error || "Could not load access rules (ensure control_plane.sql is run in Supabase)");
+  renderSqlBanner("firewall-sql-banner", data.needs_sql_setup ? data.control_plane_sql : null);
+  if (!ok && !data.needs_sql_setup) {
+    showAlert(data.error || "Could not load access rules");
     return;
   }
+  showAlert("");
   const rules = data.rules || [];
   el("rules-tbody").innerHTML =
     rules

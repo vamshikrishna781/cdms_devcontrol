@@ -599,7 +599,20 @@ class DevControlHandler(BaseHTTPRequestHandler):
 
         if path == "/api/ui/access":
             code, resp = backend_call("GET", "/api/devcontrol/access-rules")
-            self._send_json(code, resp)
+            err_msg = str(resp.get("error", "")) if isinstance(resp, dict) else ""
+            missing_table = "system_access_controls" in err_msg or "schema cache" in err_msg
+            sql_file = SERVER_ROOT / "sql" / "control_plane.sql"
+            if missing_table:
+                self._send_json(
+                    200,
+                    {
+                        "rules": [],
+                        "needs_sql_setup": True,
+                        "control_plane_sql": sql_file.read_text(encoding="utf-8") if sql_file.exists() else "",
+                    },
+                )
+            else:
+                self._send_json(code, {**(resp if isinstance(resp, dict) else {}), "needs_sql_setup": False})
             return
 
         if path == "/api/ui/database":
