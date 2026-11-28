@@ -387,6 +387,20 @@ input:checked + .slider:before { transform: translateX(21px); }
 .sql-banner { background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.35); color: #dbeafe; }
 
 .link-btn { background: none; border: none; color: #60a5fa; cursor: pointer; font-family: inherit; font-size: 0.86rem; padding: 0; text-decoration: underline; }
+.security-banner {
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.security-banner.safe { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.4); color: #d1fae5; }
+.security-banner.threat { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.5); color: #fee2e2; }
+.sub-meta { color: var(--muted); font-size: 0.77rem; margin-top: 2px; max-width: 280px; white-space: normal; word-break: break-word; }
 @media (max-width: 820px) {
   .app-shell { flex-direction: column; }
   .sidebar { width: 100%; }

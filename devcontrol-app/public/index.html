@@ -60,6 +60,7 @@
       </div>
       <nav class="nav-list" id="nav-list">
         <button class="nav-item active" data-tab="overview">Overview & Health</button>
+        <button class="nav-item" data-tab="devices">Website Devices & Security</button>
         <button class="nav-item" data-tab="users">CDMS Users & Access</button>
         <button class="nav-item" data-tab="analytics">Speed Insights & Analytics</button>
         <button class="nav-item" data-tab="logs">Logs Explorer</button>
@@ -127,6 +128,44 @@
                 <tr><th>Route</th><th>Requests</th><th>Errors</th><th>Avg Latency</th></tr>
               </thead>
               <tbody id="routes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: WEBSITE DEVICES & SUSPICIOUS ACTIVITY -->
+      <section id="tab-devices" class="tab-panel">
+        <div id="devices-security-banner" class="security-banner">
+          Checking visiting devices & suspicious activity...
+        </div>
+        <div class="kpi-grid" id="devices-kpis"></div>
+        <div class="card">
+          <div class="toolbar">
+            <input id="devices-search" type="search" placeholder="Search IP, device, browser, User-Agent, or user ID..." />
+            <select id="devices-filter">
+              <option value="all">All Visiting Devices</option>
+              <option value="active">Visiting Now (Last 15 min)</option>
+              <option value="mobile">Mobile & Tablet Only</option>
+              <option value="suspicious">Suspicious Activity Only</option>
+              <option value="blocked">Blocked IPs Only</option>
+            </select>
+            <button id="devices-search-btn" class="btn btn-secondary">Apply</button>
+            <button id="devices-clear-btn" class="btn btn-ghost">Clear History</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Device & Browser</th>
+                  <th>IP Address</th>
+                  <th>Visit Timestamps</th>
+                  <th>Traffic</th>
+                  <th>Suspicious Activity</th>
+                  <th>Access Control</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="devices-tbody"></tbody>
             </table>
           </div>
         </div>

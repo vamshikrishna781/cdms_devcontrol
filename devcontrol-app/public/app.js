@@ -65,6 +65,7 @@ function switchTab(tab) {
 async function loadActiveTab() {
   try {
     if (currentTab === "overview") await loadOverview();
+    else if (currentTab === "devices") await loadDevices();
     else if (currentTab === "users") await loadUsers();
     else if (currentTab === "analytics") await loadAnalytics();
     else if (currentTab === "logs") await loadLogs();
@@ -127,6 +128,167 @@ async function loadOverview() {
   el("uptime-summary").textContent = `${data.uptime_pct ?? 100}% healthy`;
   el("uptime-list").innerHTML = (data.uptime_checks || []).map((u) => `<div class="uptime-row"><span>${esc(u.ts_utc.slice(11, 19))} UTC — ${esc(u.target)}</span><span class="pill ${u.ok ? "pill-ok" : "pill-danger"}">HTTP ${esc(u.status_code)} (${esc(u.latency_ms)}ms)</span></div>`).join("") || `<div class="muted small">Waiting for first heartbeat probe...</div>`;
   el("routes-tbody").innerHTML = (m.routes || []).map((r) => `<tr><td><code>${esc(r.route)}</code></td><td>${esc(r.requests)}</td><td>${r.errors > 0 ? `<span class="pill pill-warn">${esc(r.errors)}</span>` : "0"}</td><td>${esc(r.avg_ms)} ms</td></tr>`).join("") || `<tr><td colspan="4" class="muted">No API requests recorded yet.</td></tr>`;
+}
+
+let cachedDevices = [];
+
+function formatTimeAgo(iso) {
+  if (!iso) return "-";
+  const ms = Date.now() - new Date(iso).getTime();
+  if (Number.isNaN(ms) || ms < 0) return "just now";
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+function formatLocalTs(iso) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+}
+
+async function loadDevices() {
+  const q = new URLSearchParams({
+    filter: el("devices-filter").value,
+    search: el("devices-search").value.trim(),
+  });
+  const { ok, data } = await api(`/api/ui/devices?${q.toString()}`);
+  if (!ok) {
+    showAlert(data.error || "Failed to load website visitor devices");
+    return;
+  }
+  showAlert("");
+  cachedDevices = data.devices || [];
+
+  const banner = el("devices-security-banner");
+  if (data.has_suspicious_activity) {
+    banner.className = "security-banner threat";
+    banner.innerHTML = `
+      <div>
+        <strong>⚠️ Suspicious Activity Detected (${esc(data.suspicious_count)} device${data.suspicious_count === 1 ? "" : "s"} flagged)</strong>
+        <div class="small" style="margin-top:3px;">Review flagged IPs below (brute-force login attempts, scanner signatures, rate-limit floods, or exploit path probes) and click <strong>Block IP</strong> if unauthorized.</div>
+      </div>
+      <button id="show-suspicious-only-btn" class="btn btn-danger btn-xs">View Flagged Only</button>
+    `;
+    el("show-suspicious-only-btn").addEventListener("click", () => {
+      el("devices-filter").value = "suspicious";
+      loadDevices();
+    });
+  } else {
+    banner.className = "security-banner safe";
+    banner.innerHTML = `
+      <div>
+        <strong>✅ No Suspicious Activity Detected</strong>
+        <div class="small" style="margin-top:3px;">All ${esc(data.total_devices)} tracked visiting device(s) show normal traffic patterns. Last check: <code>${esc(formatLocalTs(data.checked_at_utc))}</code></div>
+      </div>
+      <span class="pill pill-ok">All Clear</span>
+    `;
+  }
+
+  el("devices-kpis").innerHTML = `
+    <div class="kpi-card"><div class="kpi-label">Active Visitors (15m)</div><div class="kpi-value">${esc(data.active_15m ?? 0)}</div><div class="kpi-sub">Live browsers & phones</div></div>
+    <div class="kpi-card"><div class="kpi-label">Total Tracked Devices</div><div class="kpi-value">${esc(data.total_devices ?? 0)}</div><div class="kpi-sub">Persisted in DevControl</div></div>
+    <div class="kpi-card"><div class="kpi-label">Suspicious Flagged</div><div class="kpi-value" style="color:${data.has_suspicious_activity ? "var(--danger)" : "var(--ok)"}">${esc(data.suspicious_count ?? 0)}</div><div class="kpi-sub">${data.has_suspicious_activity ? "Action recommended" : "No threats"}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Blocked IPs</div><div class="kpi-value">${esc(data.blocked_ip_count ?? 0)}</div><div class="kpi-sub">Active ip_block firewall rules</div></div>
+  `;
+
+  el("devices-tbody").innerHTML = cachedDevices.map((d, idx) => {
+    const typeIcon = d.device_type === "Mobile" ? "📱" : d.device_type === "Tablet" ? "📲" : d.device_type === "Bot / Scanner" ? "🤖" : "💻";
+    const activeBadge = d.is_active_15m ? `<span class="pill pill-ok">Active</span>` : `<span class="pill pill-muted">Idle</span>`;
+    const suspBadge = d.is_suspicious
+      ? `<span class="pill ${d.risk_level === "CRITICAL" || d.risk_level === "HIGH" ? "pill-danger" : "pill-warn"}">${esc(d.risk_level)} (${esc(d.risk_score)}/100)</span><div class="sub-meta">${esc((d.reasons || []).join(" · "))}</div>`
+      : `<span class="pill pill-ok">Normal (Safe)</span>`;
+    const accessBadge = d.access_status === "BLOCKED"
+      ? `<span class="pill pill-danger">Blocked</span><div class="sub-meta">${esc(d.access_reason || "ip_block active")}</div>`
+      : d.access_status === "ALLOWED"
+        ? `<span class="pill pill-ok">Trusted / Allowed</span>`
+        : `<span class="pill pill-muted">Standard Access</span>`;
+
+    const actionBtn = d.access_status === "BLOCKED"
+      ? `<button class="btn btn-xs btn-secondary" data-dev-unblock="${esc(d.access_rule_id)}">Unblock</button>`
+      : `<button class="btn btn-xs btn-danger" data-dev-block="${esc(d.ip)}" data-dev-name="${esc(d.device_info)}">Block IP</button>`;
+    const secondAccessBtn = d.access_status === "NORMAL"
+      ? `<button class="btn btn-xs btn-secondary" data-dev-allow="${esc(d.ip)}">Trust IP</button>`
+      : (d.access_status === "ALLOWED" ? `<button class="btn btn-xs btn-ghost" data-dev-unblock="${esc(d.access_rule_id)}">Remove Trust</button>` : "");
+
+    return `
+      <tr>
+        <td>
+          <div>${typeIcon} <strong>${esc(d.device_info)}</strong> ${activeBadge}</div>
+          <div class="sub-meta" title="${esc(d.user_agent)}">${esc(d.device_type)} · ${esc(String(d.user_agent).slice(0, 56))}${String(d.user_agent).length > 56 ? "..." : ""}</div>
+        </td>
+        <td>
+          <div><code>${esc(d.ip)}</code> <span class="pill pill-muted">${d.is_local_ip ? "LAN/Local" : "External"}</span></div>
+          ${d.last_user_id ? `<div class="sub-meta">User ID: <code>${esc(String(d.last_user_id).slice(0, 14))}...</code></div>` : ""}
+        </td>
+        <td>
+          <div><strong>${esc(formatTimeAgo(d.last_seen_utc))}</strong></div>
+          <div class="sub-meta">Last: ${esc(formatLocalTs(d.last_seen_utc))}</div>
+          <div class="sub-meta">First: ${esc(formatLocalTs(d.first_seen_utc))}</div>
+        </td>
+        <td>
+          <div><strong>${esc(d.total_requests)} reqs</strong> (${esc(d.recent_rpm)}/min)</div>
+          <div class="sub-meta">Auth fails: ${esc(d.failed_auth_count)} · 4xx: ${esc(d.error_4xx)} · 5xx: ${esc(d.error_5xx)} · 429: ${esc(d.rate_limited_count)}</div>
+        </td>
+        <td>${suspBadge}</td>
+        <td>${accessBadge}</td>
+        <td>
+          <div class="btn-group">
+            <button class="btn btn-xs btn-ghost" data-dev-inspect="${idx}">Inspect</button>
+            ${actionBtn}
+            ${secondAccessBtn}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="7" class="muted">No matching visiting devices recorded yet — open your website URL (e.g. :8080) to capture live visits!</td></tr>`;
+
+  el("devices-tbody").querySelectorAll("[data-dev-inspect]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const dev = cachedDevices[Number(b.dataset.devInspect)];
+      if (!dev) return;
+      el("details-modal-title").textContent = `Device Details — ${dev.device_info} (${dev.ip})`;
+      el("user-details-json").textContent = JSON.stringify(dev, null, 2);
+      el("user-details-modal").classList.remove("hidden");
+    });
+  });
+
+  el("devices-tbody").querySelectorAll("[data-dev-block]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const ip = b.dataset.devBlock;
+      const reason = prompt(`Block IP ${ip} (${b.dataset.devName}) from accessing the website? Enter reason:`, "Blocked from Website Devices Monitor");
+      if (reason === null) return;
+      const { ok: aOk, data: aData } = await api("/api/ui/access", {
+        method: "POST",
+        body: JSON.stringify({ rule_type: "ip_block", target_value: ip, reason }),
+      });
+      if (!aOk) showAlert(aData.error || "Failed to block IP");
+      else loadDevices();
+    });
+  });
+
+  el("devices-tbody").querySelectorAll("[data-dev-allow]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const ip = b.dataset.devAllow;
+      const { ok: aOk, data: aData } = await api("/api/ui/access", {
+        method: "POST",
+        body: JSON.stringify({ rule_type: "ip_allow", target_value: ip, reason: "Trusted device whitelisted via Website Devices panel" }),
+      });
+      if (!aOk) showAlert(aData.error || "Failed to whitelist IP");
+      else loadDevices();
+    });
+  });
+
+  el("devices-tbody").querySelectorAll("[data-dev-unblock]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await api(`/api/ui/access/${encodeURIComponent(b.dataset.devUnblock)}`, { method: "DELETE" });
+      loadDevices();
+    });
+  });
 }
 
 // ==================== CDMS USERS & ACCESS CONTROL ====================
@@ -514,6 +676,15 @@ async function boot() {
   el("traces-apply-btn").addEventListener("click", loadTraces);
   el("traces-clear-btn").addEventListener("click", () => { el("traces-filter").value = ""; loadTraces(); });
 
+  // Devices tab
+  el("devices-search-btn").addEventListener("click", loadDevices);
+  el("devices-filter").addEventListener("change", loadDevices);
+  el("devices-clear-btn").addEventListener("click", async () => {
+    if (!confirm("Clear persisted visitor device history? Active visits will re-appear as traffic arrives.")) return;
+    await api("/api/ui/devices/clear-history", { method: "POST" });
+    loadDevices();
+  });
+
   // Users modal
   el("users-search-btn").addEventListener("click", loadUsers);
   el("users-role-filter").addEventListener("change", loadUsers);
@@ -642,7 +813,7 @@ async function boot() {
     if (autoRefreshTimer) clearInterval(autoRefreshTimer);
     if (el("auto-refresh-toggle").checked) {
       autoRefreshTimer = setInterval(() => {
-        if (!el("app-shell").classList.contains("hidden") && ["overview", "analytics", "logs", "events", "traces"].includes(currentTab)) {
+        if (!el("app-shell").classList.contains("hidden") && ["overview", "devices", "analytics", "logs", "events", "traces"].includes(currentTab)) {
           loadActiveTab();
         }
       }, 3000);

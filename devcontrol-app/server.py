@@ -168,6 +168,32 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_events_ts ON system_events(ts_utc DESC);
 
+            CREATE TABLE IF NOT EXISTS visitor_devices (
+                device_key TEXT PRIMARY KEY,
+                ip TEXT NOT NULL,
+                device_info TEXT NOT NULL,
+                device_type TEXT NOT NULL,
+                user_agent TEXT NOT NULL,
+                first_seen_utc TEXT NOT NULL,
+                last_seen_utc TEXT NOT NULL,
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                error_4xx INTEGER NOT NULL DEFAULT 0,
+                error_5xx INTEGER NOT NULL DEFAULT 0,
+                failed_auth_count INTEGER NOT NULL DEFAULT 0,
+                rate_limited_count INTEGER NOT NULL DEFAULT 0,
+                blocked_count INTEGER NOT NULL DEFAULT 0,
+                not_found_count INTEGER NOT NULL DEFAULT 0,
+                suspicious_probe_hits INTEGER NOT NULL DEFAULT 0,
+                recent_rpm INTEGER NOT NULL DEFAULT 0,
+                is_suspicious INTEGER NOT NULL DEFAULT 0,
+                risk_score INTEGER NOT NULL DEFAULT 0,
+                risk_level TEXT NOT NULL DEFAULT 'NONE',
+                reasons_json TEXT NOT NULL DEFAULT '[]',
+                recent_paths_json TEXT NOT NULL DEFAULT '[]',
+                last_user_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_visitors_last_seen ON visitor_devices(last_seen_utc DESC);
+
             CREATE TABLE IF NOT EXISTS admin_auth (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 username TEXT NOT NULL,
@@ -441,6 +467,96 @@ def ingest_otlp_traces(payload: dict[str, Any]) -> int:
     return len(rows)
 
 
+def sync_visitor_devices(visitors: list[dict[str, Any]]) -> None:
+    if not visitors:
+        return
+    alerted: list[tuple[str, str, str]] = []
+    with DB_LOCK, sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        for v in visitors:
+            key = str(v.get("DeviceKey") or v.get("device_key") or "").strip()
+            ip = str(v.get("Ip") or v.get("ip") or "unknown").strip()
+            if not key:
+                continue
+            existing = conn.execute(
+                "SELECT is_suspicious, risk_score FROM visitor_devices WHERE device_key = ?",
+                (key,),
+            ).fetchone()
+            device_info = str(v.get("DeviceInfo") or v.get("device_info") or "Unknown")
+            device_type = str(v.get("DeviceType") or v.get("device_type") or "Unknown")
+            user_agent = str(v.get("UserAgent") or v.get("user_agent") or "Unknown")
+            first_seen = str(v.get("FirstSeenUtc") or v.get("first_seen_utc") or "")
+            last_seen = str(v.get("LastSeenUtc") or v.get("last_seen_utc") or "")
+            total_req = int(v.get("TotalRequests") or v.get("total_requests") or 0)
+            e4 = int(v.get("Error4xx") or v.get("error_4xx") or 0)
+            e5 = int(v.get("Error5xx") or v.get("error_5xx") or 0)
+            f_auth = int(v.get("FailedAuthCount") or v.get("failed_auth_count") or 0)
+            rl = int(v.get("RateLimitedCount") or v.get("rate_limited_count") or 0)
+            blk = int(v.get("BlockedCount") or v.get("blocked_count") or 0)
+            nf = int(v.get("NotFoundCount") or v.get("not_found_count") or 0)
+            probes = int(v.get("SuspiciousProbeHits") or v.get("suspicious_probe_hits") or 0)
+            rpm = int(v.get("RecentRpm") or v.get("recent_rpm") or 0)
+            is_susp = 1 if (v.get("IsSuspicious") or v.get("is_suspicious")) else 0
+            risk_score = int(v.get("RiskScore") or v.get("risk_score") or 0)
+            risk_level = str(v.get("RiskLevel") or v.get("risk_level") or "NONE")
+            reasons = v.get("SuspiciousReasons") or v.get("suspicious_reasons") or []
+            recent_paths = v.get("RecentPaths") or v.get("recent_paths") or []
+            last_uid = v.get("LastUserId") or v.get("last_user_id")
+
+            was_susp = int(existing["is_suspicious"]) if existing else 0
+            if is_susp and (not was_susp):
+                alerted.append((ip, f"{device_info} ({risk_level})", "; ".join(str(r) for r in reasons)))
+
+            conn.execute(
+                """
+                INSERT INTO visitor_devices (
+                    device_key, ip, device_info, device_type, user_agent,
+                    first_seen_utc, last_seen_utc, total_requests, error_4xx, error_5xx,
+                    failed_auth_count, rate_limited_count, blocked_count, not_found_count,
+                    suspicious_probe_hits, recent_rpm, is_suspicious, risk_score, risk_level,
+                    reasons_json, recent_paths_json, last_user_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_key) DO UPDATE SET
+                    device_info = excluded.device_info,
+                    device_type = excluded.device_type,
+                    first_seen_utc = CASE
+                        WHEN excluded.first_seen_utc < visitor_devices.first_seen_utc THEN excluded.first_seen_utc
+                        ELSE visitor_devices.first_seen_utc
+                    END,
+                    last_seen_utc = excluded.last_seen_utc,
+                    total_requests = excluded.total_requests,
+                    error_4xx = excluded.error_4xx,
+                    error_5xx = excluded.error_5xx,
+                    failed_auth_count = excluded.failed_auth_count,
+                    rate_limited_count = excluded.rate_limited_count,
+                    blocked_count = excluded.blocked_count,
+                    not_found_count = excluded.not_found_count,
+                    suspicious_probe_hits = excluded.suspicious_probe_hits,
+                    recent_rpm = excluded.recent_rpm,
+                    is_suspicious = excluded.is_suspicious,
+                    risk_score = excluded.risk_score,
+                    risk_level = excluded.risk_level,
+                    reasons_json = excluded.reasons_json,
+                    recent_paths_json = excluded.recent_paths_json,
+                    last_user_id = COALESCE(excluded.last_user_id, visitor_devices.last_user_id)
+                """,
+                (
+                    key, ip, device_info, device_type, user_agent,
+                    first_seen, last_seen, total_req, e4, e5,
+                    f_auth, rl, blk, nf, probes, rpm,
+                    is_susp, risk_score, risk_level,
+                    json.dumps(reasons), json.dumps(recent_paths), last_uid,
+                ),
+            )
+        conn.execute(
+            "DELETE FROM visitor_devices WHERE device_key NOT IN "
+            "(SELECT device_key FROM visitor_devices ORDER BY last_seen_utc DESC LIMIT 500)"
+        )
+        conn.commit()
+    for ip, title_suffix, detail in alerted:
+        record_event("SECURITY", "WARN", f"Suspicious device activity: {ip} — {title_suffix}", detail, actor="ids-monitor")
+
+
 def background_collector_loop(stop_event: threading.Event) -> None:
     tick = 0
     last_backend_ok: bool | None = None
@@ -470,6 +586,9 @@ def background_collector_loop(stop_event: threading.Event) -> None:
                 db_execute(
                     "DELETE FROM metrics_history WHERE id NOT IN (SELECT id FROM metrics_history ORDER BY id DESC LIMIT 1440)"
                 )
+            v_code, v_resp = backend_call("GET", "/api/devcontrol/visitors", timeout=6)
+            if v_code == 200 and isinstance(v_resp, dict):
+                sync_visitor_devices(v_resp.get("visitors") or [])
         except Exception:
             pass
 
@@ -819,6 +938,12 @@ class DevControlHandler(BaseHTTPRequestHandler):
             self._send_json(code, resp)
             return
 
+        if path == "/api/ui/devices/clear-history":
+            db_execute("DELETE FROM visitor_devices")
+            record_event("SYSTEM", "INFO", "Cleared persisted visitor device history", "", actor=actor)
+            self._send_json(200, {"cleared": True})
+            return
+
         if path == "/api/ui/cache-refresh":
             code, resp = backend_call("POST", "/api/devcontrol/cache/refresh")
             record_event("SYSTEM", "INFO", "Backend policy cache flushed", "", actor=actor)
@@ -978,6 +1103,133 @@ class DevControlHandler(BaseHTTPRequestHandler):
         if path == "/api/ui/users/meta":
             code, resp = backend_call("GET", "/api/devcontrol/users/meta")
             self._send_json(code, resp)
+            return
+
+        if path == "/api/ui/devices":
+            v_code, v_resp = backend_call("GET", "/api/devcontrol/visitors")
+            if v_code == 200 and isinstance(v_resp, dict):
+                sync_visitor_devices(v_resp.get("visitors") or [])
+
+            a_code, a_resp = backend_call("GET", "/api/devcontrol/access-rules")
+            rules = a_resp.get("rules", []) if (a_code == 200 and isinstance(a_resp, dict)) else []
+            ip_block_map: dict[str, dict[str, Any]] = {}
+            ip_allow_map: dict[str, dict[str, Any]] = {}
+            for r in rules:
+                if not isinstance(r, dict):
+                    continue
+                if r.get("is_active") is False:
+                    continue
+                rt = str(r.get("rule_type") or "").lower()
+                tv = str(r.get("target_value") or "").strip().lower()
+                if not tv:
+                    continue
+                if rt == "ip_block" and tv not in ip_block_map:
+                    ip_block_map[tv] = r
+                elif rt == "ip_allow" and tv not in ip_allow_map:
+                    ip_allow_map[tv] = r
+
+            rows = db_query(
+                "SELECT * FROM visitor_devices ORDER BY is_suspicious DESC, risk_score DESC, last_seen_utc DESC LIMIT 300"
+            )
+            now_dt = dt.datetime.now(dt.timezone.utc)
+            search_term = qs.get("search", [""])[0].strip().lower()
+            filter_mode = qs.get("filter", ["all"])[0].strip().lower()
+
+            enriched: list[dict[str, Any]] = []
+            active_15m = 0
+            suspicious_total = 0
+
+            for row in rows:
+                ip = str(row.get("ip") or "").strip()
+                ip_lower = ip.lower()
+                last_iso = str(row.get("last_seen_utc") or "")
+                is_active_15m = False
+                try:
+                    last_dt = dt.datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+                    is_active_15m = (now_dt - last_dt).total_seconds() <= 900
+                except Exception:
+                    pass
+                if is_active_15m:
+                    active_15m += 1
+
+                blk_rule = ip_block_map.get(ip_lower)
+                allow_rule = ip_allow_map.get(ip_lower)
+                access_status = "BLOCKED" if blk_rule else ("ALLOWED" if allow_rule else "NORMAL")
+                active_rule = blk_rule or allow_rule
+
+                is_susp = bool(row.get("is_suspicious"))
+                if is_susp:
+                    suspicious_total += 1
+
+                reasons = []
+                recent_paths = []
+                try:
+                    reasons = json.loads(row.get("reasons_json") or "[]")
+                except Exception:
+                    pass
+                try:
+                    recent_paths = json.loads(row.get("recent_paths_json") or "[]")
+                except Exception:
+                    pass
+
+                item = {
+                    "device_key": row["device_key"],
+                    "ip": ip,
+                    "is_local_ip": ip_lower.startswith(("127.", "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3", "::1")),
+                    "device_info": row["device_info"],
+                    "device_type": row["device_type"],
+                    "user_agent": row["user_agent"],
+                    "first_seen_utc": row["first_seen_utc"],
+                    "last_seen_utc": row["last_seen_utc"],
+                    "is_active_15m": is_active_15m,
+                    "total_requests": row["total_requests"],
+                    "error_4xx": row["error_4xx"],
+                    "error_5xx": row["error_5xx"],
+                    "failed_auth_count": row["failed_auth_count"],
+                    "rate_limited_count": row["rate_limited_count"],
+                    "blocked_count": row["blocked_count"],
+                    "not_found_count": row["not_found_count"],
+                    "suspicious_probe_hits": row["suspicious_probe_hits"],
+                    "recent_rpm": row["recent_rpm"],
+                    "is_suspicious": is_susp,
+                    "risk_score": row["risk_score"],
+                    "risk_level": row["risk_level"],
+                    "reasons": reasons,
+                    "recent_paths": recent_paths,
+                    "last_user_id": row.get("last_user_id"),
+                    "access_status": access_status,
+                    "access_rule_id": active_rule.get("id") if active_rule else None,
+                    "access_reason": active_rule.get("reason") if active_rule else None,
+                }
+
+                if search_term:
+                    hay = f"{ip} {item['device_info']} {item['device_type']} {item['user_agent']} {' '.join(str(x) for x in reasons)} {item['last_user_id'] or ''}".lower()
+                    if search_term not in hay:
+                        continue
+                if filter_mode == "active" and not is_active_15m:
+                    continue
+                if filter_mode == "mobile" and item["device_type"] not in ("Mobile", "Tablet"):
+                    continue
+                if filter_mode == "suspicious" and not is_susp:
+                    continue
+                if filter_mode == "blocked" and access_status != "BLOCKED":
+                    continue
+
+                enriched.append(item)
+
+            self._send_json(
+                200,
+                {
+                    "backend_connected": v_code == 200,
+                    "total_devices": len(rows),
+                    "active_15m": active_15m,
+                    "suspicious_count": suspicious_total,
+                    "has_suspicious_activity": suspicious_total > 0,
+                    "blocked_ip_count": len(ip_block_map),
+                    "devices": enriched,
+                    "checked_at_utc": now_dt.isoformat(),
+                },
+            )
             return
 
         if path == "/api/ui/users":
