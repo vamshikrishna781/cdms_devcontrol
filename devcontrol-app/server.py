@@ -956,7 +956,36 @@ class DevControlHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    import sys
+
     init_db()
+    if "--rotate-key" in sys.argv:
+        new_secret = f"dcms_sec_{secrets.token_urlsafe(32)}"
+        prefix = new_secret[:12] + "***"
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        admin = get_admin_record()
+        new_ver = int(admin["key_version"]) + 1
+        db_execute(
+            "UPDATE admin_auth SET secret_key_hash = ?, secret_key_prefix = ?, key_version = ?, updated_at_utc = ? WHERE id = 1",
+            (pbkdf2_hash(new_secret), prefix, new_ver, now_iso),
+        )
+        record_event("SECURITY", "INFO", "Secret Key rotated via server CLI", f"Prefix {prefix} (v{new_ver})", actor="cli")
+        print(f"New Secret Key (save now, stored only as PBKDF2 hash): {new_secret}")
+        return
+
+    if "--reset-from-env" in sys.argv:
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        prefix = INIT_SECRET_KEY[:6] + "***" if len(INIT_SECRET_KEY) >= 6 else "***"
+        admin = get_admin_record()
+        new_ver = int(admin["key_version"]) + 1
+        db_execute(
+            "UPDATE admin_auth SET username = ?, password_hash = ?, secret_key_hash = ?, secret_key_prefix = ?, key_version = ?, updated_at_utc = ? WHERE id = 1",
+            (INIT_ADMIN_USER, pbkdf2_hash(INIT_ADMIN_PASSWORD), pbkdf2_hash(INIT_SECRET_KEY), prefix, new_ver, now_iso),
+        )
+        record_event("SECURITY", "WARN", "Admin credentials reset from .env", f"User={INIT_ADMIN_USER} (v{new_ver})", actor="cli")
+        print(f"Admin credentials reset to .env values (user={INIT_ADMIN_USER}, version=v{new_ver}).")
+        return
+
     stop_event = threading.Event()
     worker = threading.Thread(target=background_collector_loop, args=(stop_event,), daemon=True)
     worker.start()
