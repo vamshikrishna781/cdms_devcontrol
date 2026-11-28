@@ -1,0 +1,39 @@
+{
+  "description": "Cloudflare Free Tier WAF, Rate Limiting, and Cache Ruleset reference for DCMS",
+  "waf_custom_rules": [
+    {
+      "name": "Block secret and scanner probes",
+      "expression": "(http.request.uri.path contains \"/.env\") or (http.request.uri.path contains \"/.git\") or (http.request.uri.path contains \"wp-login\") or (http.user_agent contains \"sqlmap\") or (http.user_agent contains \"nikto\")",
+      "action": "block"
+    },
+    {
+      "name": "Restrict public access to /metrics unless metrics header supplied",
+      "expression": "(http.request.uri.path eq \"/metrics\") and (len(http.request.headers[\"x-metrics-token\"]) eq 0) and (len(http.request.headers[\"authorization\"]) eq 0)",
+      "action": "block"
+    }
+  ],
+  "rate_limiting_rules": [
+    {
+      "name": "Auth & CAPTCHA endpoint flood protection",
+      "expression": "starts_with(http.request.uri.path, \"/api/login\") or starts_with(http.request.uri.path, \"/api/forgot-password\") or starts_with(http.request.uri.path, \"/api/verify-otp\") or starts_with(http.request.uri.path, \"/api/captcha\")",
+      "characteristics": ["ip.src"],
+      "requests_per_period": 20,
+      "period_seconds": 60,
+      "mitigation_timeout_seconds": 60,
+      "action": "block"
+    }
+  ],
+  "cache_rules": [
+    {
+      "name": "Bypass cache on all API and health endpoints",
+      "expression": "starts_with(http.request.uri.path, \"/api/\") or starts_with(http.request.uri.path, \"/health\") or (http.request.uri.path eq \"/metrics\")",
+      "cache": false
+    },
+    {
+      "name": "Cache fingerprinted frontend assets aggressively",
+      "expression": "starts_with(http.request.uri.path, \"/assets/\")",
+      "cache": true,
+      "edge_ttl_seconds": 2592000
+    }
+  ]
+}

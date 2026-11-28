@@ -1,0 +1,40 @@
+# Render Blueprint for Free-Tier Backend Deployment
+# Copy/link this file in Render Dashboard -> Blueprints (or Backend Repo root)
+services:
+  - type: web
+    name: dcms-backend-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./server/docker/backend.Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: LOG_FORMAT
+        value: json
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_LMS_BUCKET
+        value: co-resources
+      - key: ALLOWED_ORIGINS
+        sync: false # Set to https://your-vercel-app.vercel.app
+      - key: OTEL_SERVICE_NAME
+        value: cadet-management-api
+      - key: OTEL_EXPORTER_OTLP_ENDPOINT
+        sync: false # Grafana Cloud Free OTLP endpoint (e.g. https://otlp-gateway-...grafana.net/otlp)
+      - key: OTEL_EXPORTER_OTLP_HEADERS
+        sync: false # Authorization=Basic <base64_instance_id:token>
+      - key: METRICS_TOKEN
+        generateValue: true
+      - key: DEVCONTROL_ADMIN_KEY
+        generateValue: true
+      - key: RATE_LIMIT_GLOBAL_PER_MIN
+        value: "180"
+      - key: RATE_LIMIT_AUTH_PER_MIN
+        value: "20"

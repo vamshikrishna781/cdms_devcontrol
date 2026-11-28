@@ -1,0 +1,13 @@
+{
+  "rate_limiting": {
+    "global_per_minute_per_ip": 180,
+    "auth_endpoints_per_minute_per_ip": 20
+  },
+  "security_headers": {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin"
+  },
+  "access_control_tables": "public.system_access_controls",
+  "supported_rule_types": ["ip_block", "ip_allow", "user_block", "role_block"]
+}

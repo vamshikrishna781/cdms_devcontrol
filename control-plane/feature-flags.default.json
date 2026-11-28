@@ -1,0 +1,13 @@
+{
+  "flags": {
+    "maintenance_mode": false,
+    "read_only_mode": false,
+    "registration_enabled": true,
+    "lms_enabled": true,
+    "camps_enabled": true,
+    "fallin_enabled": true,
+    "events_enabled": true,
+    "profile_edit_enabled": true,
+    "audit_logging_enabled": true
+  }
+}

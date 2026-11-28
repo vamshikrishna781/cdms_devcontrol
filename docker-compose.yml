@@ -1,0 +1,78 @@
+# Unified Single-Server Stack (use when merging Vercel + Render onto one VPS/server)
+# Start app only:
+#   docker compose up -d --build
+# Start app + full observability (Grafana, Prometheus, Loki, Tempo, OTel Collector):
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d --build
+
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: server/docker/backend.Dockerfile
+    container_name: dcms-backend
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      PORT: "5000"
+      LOG_FORMAT: json
+      SUPABASE_URL: ${SUPABASE_URL}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+      SUPABASE_LMS_BUCKET: ${SUPABASE_LMS_BUCKET:-co-resources}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-cadet-management-api}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      DEVCONTROL_ADMIN_KEY: ${DEVCONTROL_ADMIN_KEY:-}
+      RATE_LIMIT_GLOBAL_PER_MIN: ${RATE_LIMIT_GLOBAL_PER_MIN:-180}
+      RATE_LIMIT_AUTH_PER_MIN: ${RATE_LIMIT_AUTH_PER_MIN:-20}
+    expose:
+      - "5000"
+    networks:
+      - dcms-net
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: server/docker/frontend.Dockerfile
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL}
+        VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY}
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_ENABLE_SELF_HOSTED_VITALS: ${VITE_ENABLE_SELF_HOSTED_VITALS:-true}
+    container_name: dcms-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    expose:
+      - "80"
+    networks:
+      - dcms-net
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: dcms-caddy
+    restart: unless-stopped
+    depends_on:
+      - frontend
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN_NAME: ${DOMAIN_NAME:-localhost}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - dcms-net
+
+networks:
+  dcms-net:
+    driver: bridge
+
+volumes:
+  caddy-data:
+  caddy-config:

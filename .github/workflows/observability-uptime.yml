@@ -1,0 +1,27 @@
+name: DCMS Uptime & Synthetic Health Monitor
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  synthetic-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe Frontend (Vercel / Custom Domain)
+        if: ${{ vars.PUBLIC_FRONTEND_URL != '' }}
+        run: |
+          code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 "${{ vars.PUBLIC_FRONTEND_URL }}")
+          echo "Frontend status: $code"
+          test "$code" -lt 400
+
+      - name: Probe Backend Health & Readiness (Render / Custom API)
+        if: ${{ vars.PUBLIC_BACKEND_URL != '' }}
+        run: |
+          echo "Checking /health (also keeps Render free instance warm during schedule)..."
+          curl -fsS --max-time 60 "${{ vars.PUBLIC_BACKEND_URL }}/health"
+          echo ""
+          echo "Checking /health/ready..."
+          curl -fsS --max-time 30 "${{ vars.PUBLIC_BACKEND_URL }}/health/ready"
+          echo ""

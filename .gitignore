@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+*.log
+grafana-storage/
+prometheus-data/
+loki-data/
+tempo-data/
+__pycache__/
+*.py[cod]

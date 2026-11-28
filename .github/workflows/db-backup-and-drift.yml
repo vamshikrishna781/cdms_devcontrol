@@ -1,0 +1,23 @@
+name: CDMS Database Health & Control Audit
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  db-control-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check DevControl DB Stats & Feature Flags
+        if: ${{ vars.PUBLIC_BACKEND_URL != '' && secrets.DEVCONTROL_ADMIN_KEY != '' }}
+        env:
+          DEVCONTROL_API_URL: ${{ vars.PUBLIC_BACKEND_URL }}
+          DEVCONTROL_ADMIN_KEY: ${{ secrets.DEVCONTROL_ADMIN_KEY }}
+        run: |
+          python3 control-plane/devcontrol.py db stats
+          python3 control-plane/devcontrol.py flags list

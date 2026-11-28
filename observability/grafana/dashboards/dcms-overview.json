@@ -1,0 +1,65 @@
+{
+  "title": "DCMS — Full Stack Observability & Web Vitals",
+  "uid": "dcms-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "API Request Rate (req/s)",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(dcms_http_requests_total[5m]))" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "5xx Error Rate",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum(rate(dcms_http_requests_total{status=~\"5..\"}[5m])) or vector(0)" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Rate-Limited Blocked Requests",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "dcms_security_rate_limited_total" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "API Memory (MB)",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "dcms_dotnet_working_set_bytes / 1048576" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HTTP Requests by Route & Status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum by (route, status) (rate(dcms_http_requests_total[5m]))" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Average API Latency by Route (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "1000 * (sum by (route) (rate(dcms_http_request_duration_seconds_sum[5m])) / clamp_min(sum by (route) (rate(dcms_http_request_duration_seconds_count[5m])), 1e-6))" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Frontend Speed Insights — Avg Core Web Vitals",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "sum by (metric) (rate(dcms_web_vitals_sum[15m])) / clamp_min(sum by (metric) (rate(dcms_web_vitals_count[15m])), 1e-6)" }]
+    }
+  ]
+}

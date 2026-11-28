@@ -1,0 +1,43 @@
+# Reverse proxy + Automatic HTTPS + CDN Caching + Compression + Security Headers
+# Set DOMAIN_NAME in server/.env (use `localhost` for local testing or `app.yourdomain.com` in production)
+{$DOMAIN_NAME:localhost} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	@api path /api/* /health /health/*
+	handle @api {
+		reverse_proxy backend:5000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Block direct public scraping of Prometheus /metrics at edge (internal Docker network only)
+	@metrics path /metrics
+	handle @metrics {
+		respond "Forbidden" 403
+	}
+
+	@static path /assets/* *.woff2 *.png *.jpg *.svg *.webp
+	handle @static {
+		header Cache-Control "public, max-age=31536000, immutable"
+		reverse_proxy frontend:80
+	}
+
+	handle {
+		reverse_proxy frontend:80
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
