@@ -1,4 +1,5 @@
 let currentTab = "overview";
+let logsViewMode = "console";
 let autoRefreshTimer = null;
 
 const el = (id) => document.getElementById(id);
@@ -30,7 +31,8 @@ function showLogin() {
   el("app-shell").classList.add("hidden");
 }
 
-function showApp() {
+function showApp(username) {
+  if (username) el("logged-user-badge").textContent = `Admin: ${username} (3FA)`;
   el("login-view").classList.add("hidden");
   el("app-shell").classList.remove("hidden");
   loadActiveTab();
@@ -64,10 +66,12 @@ async function loadActiveTab() {
     if (currentTab === "overview") await loadOverview();
     else if (currentTab === "analytics") await loadAnalytics();
     else if (currentTab === "logs") await loadLogs();
+    else if (currentTab === "events") await loadEvents();
     else if (currentTab === "traces") await loadTraces();
     else if (currentTab === "flags") await loadFlags();
     else if (currentTab === "firewall") await loadFirewall();
     else if (currentTab === "database") await loadDatabase();
+    else if (currentTab === "security") await loadSecurityInfo();
   } catch (err) {
     if (err.message !== "Unauthorized") {
       showAlert(`Error loading ${currentTab}: ${err.message}`);
@@ -194,7 +198,7 @@ async function loadAnalytics() {
         <div class="kpi-sub">Samples: ${esc(v.samples)} | Good: ${esc(v.good)} | Warn: ${esc(v.needs_improvement)} | Poor: ${esc(v.poor)}</div>
       </div>`
       )
-      .join("") || `<div class="muted">No frontend Core Web Vitals recorded yet — visit the app frontend in your browser first!</div>`;
+      .join("") || `<div class="muted">No frontend Core Web Vitals recorded yet — visit the app frontend first!</div>`;
 
   const routes = m.routes || [];
   el("analytics-routes-tbody").innerHTML =
@@ -213,11 +217,99 @@ async function loadAnalytics() {
       .join("") || `<tr><td colspan="5" class="muted">No route traffic yet.</td></tr>`;
 }
 
+function setLogsViewMode(mode) {
+  logsViewMode = mode;
+  el("mode-console-btn").className = mode === "console" ? "btn btn-primary" : "btn btn-secondary";
+  el("mode-table-btn").className = mode === "table" ? "btn btn-primary" : "btn btn-secondary";
+  el("logs-console-pane").classList.toggle("hidden", mode !== "console");
+  el("logs-table-pane").classList.toggle("hidden", mode !== "table");
+  loadLogs();
+}
+
 async function loadLogs() {
+  const filterVal = el("logs-status-filter").value;
+  const searchVal = el("logs-search").value;
+
+  if (logsViewMode === "console") {
+    const q = new URLSearchParams({
+      limit: "200",
+      level: filterVal === "5xx" ? "ERROR" : filterVal,
+      search: searchVal,
+    });
+    const { ok, data } = await api(`/api/ui/console-logs?${q.toString()}`);
+    if (!ok) {
+      showAlert(data.error || "Unable to load console logs");
+      return;
+    }
+
+    const combined = [];
+    for (const c of data.console_logs || []) {
+      combined.push({
+        ts: c.TimestampUtc,
+        kind: "APP",
+        level: c.Level,
+        text: `[${c.Category}] ${c.Message}`,
+        device: "",
+        exception: c.Exception || "",
+        traceId: c.TraceId || "",
+      });
+    }
+    for (const h of data.http_logs || []) {
+      const st = h.StatusCode;
+      const lvl = st >= 500 ? "ERROR" : st >= 400 ? "WARN" : "HTTP";
+      combined.push({
+        ts: h.TimestampUtc,
+        kind: "HTTP",
+        level: lvl,
+        text: `${h.ClientIp} "${h.Method} ${h.Path}" ${st} ${h.DurationMs}ms`,
+        device: `${h.DeviceInfo || "Unknown"} · ${h.UserAgent || ""}`,
+        exception: h.Error || "",
+        traceId: h.TraceId || "",
+      });
+    }
+
+    combined.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+
+    const pane = el("logs-console-pane");
+    pane.innerHTML =
+      combined
+        .slice(-250)
+        .map((line) => {
+          const isErr = line.level === "ERROR" || line.level === "CRIT";
+          const isWarn = line.level === "WARN";
+          const rowCls = isErr ? "lvl-err" : isWarn ? "lvl-warn" : "";
+          const tagCls = isErr ? "err" : isWarn ? "warn" : line.kind === "HTTP" ? "ok" : "info";
+          const tsShort = String(line.ts).slice(11, 19);
+          return `
+          <div class="console-line ${rowCls}">
+            <span class="c-time">${esc(tsShort)}</span>
+            <span class="c-tag ${tagCls}">[${esc(line.level)}]</span>
+            <span class="c-msg">${esc(line.text)}</span>
+            ${line.device ? `<span class="c-device">📱 ${esc(line.device)}</span>` : ""}
+            ${line.traceId ? `<button class="link-btn" data-jump-trace="${esc(line.traceId)}">trace:${esc(line.traceId.slice(0, 8))}</button>` : ""}
+            ${line.exception ? `<div class="c-exc">${esc(line.exception)}</div>` : ""}
+          </div>`;
+        })
+        .join("") || `<div class="muted small">Waiting for live console & request activity...</div>`;
+
+    if (el("console-autoscroll").checked) {
+      pane.scrollTop = pane.scrollHeight;
+    }
+
+    pane.querySelectorAll("[data-jump-trace]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        el("traces-filter").value = btn.dataset.jumpTrace;
+        switchTab("traces");
+      });
+    });
+    return;
+  }
+
+  // Table view
   const q = new URLSearchParams({
     limit: "150",
-    status: el("logs-status-filter").value,
-    search: el("logs-search").value,
+    status: filterVal === "ERROR" ? "4xx+" : filterVal === "WARN" ? "4xx+" : filterVal,
+    search: searchVal,
   });
   const { ok, data } = await api(`/api/ui/logs?${q.toString()}`);
   if (!ok) {
@@ -234,20 +326,46 @@ async function loadLogs() {
         <tr>
           <td>${esc(String(l.TimestampUtc).slice(11, 19))}</td>
           <td><span class="pill ${badge}">${esc(st)}</span></td>
-          <td><code>${esc(l.Method)} ${esc(l.Path)}</code></td>
+          <td><code>${esc(l.Method)} ${esc(l.Path)}</code>${l.Error ? ` <span class="pill pill-danger">${esc(l.Error)}</span>` : ""}</td>
           <td>${esc(l.DurationMs)} ms</td>
+          <td title="${esc(l.UserAgent)}">${esc(l.DeviceInfo || l.UserAgent || "-")}</td>
           <td>${esc(l.ClientIp)}</td>
           <td><button class="link-btn" data-jump-trace="${esc(l.TraceId)}">${esc(l.TraceId)}</button></td>
         </tr>`;
       })
-      .join("") || `<tr><td colspan="6" class="muted">No matching logs yet.</td></tr>`;
+      .join("") || `<tr><td colspan="7" class="muted">No matching HTTP logs yet.</td></tr>`;
 
-  document.querySelectorAll("[data-jump-trace]").forEach((btn) => {
+  el("logs-tbody").querySelectorAll("[data-jump-trace]").forEach((btn) => {
     btn.addEventListener("click", () => {
       el("traces-filter").value = btn.dataset.jumpTrace;
       switchTab("traces");
     });
   });
+}
+
+async function loadEvents() {
+  const cat = el("events-category-filter").value;
+  const q = cat ? `?category=${encodeURIComponent(cat)}` : "";
+  const { data } = await api(`/api/ui/events${q}`);
+  const events = data.events || [];
+  el("events-list").innerHTML =
+    events
+      .map((ev) => {
+        const sev = ev.severity || "INFO";
+        const badge = sev === "ERROR" || sev === "CRIT" ? "pill-danger" : sev === "WARN" ? "pill-warn" : "pill-ok";
+        return `
+        <div class="event-row">
+          <div>
+            <div class="event-title">
+              <span class="pill ${badge}">${esc(ev.category)}</span>
+              ${esc(ev.title)}
+            </div>
+            <div class="event-meta">${esc(ev.detail || "")} · Actor: <code>${esc(ev.actor || "system")}</code></div>
+          </div>
+          <div class="muted small">${esc(String(ev.ts_utc).slice(0, 19).replace("T", " "))} UTC</div>
+        </div>`;
+      })
+      .join("") || `<div class="muted small">No operational events recorded yet.</div>`;
 }
 
 async function loadTraces() {
@@ -269,7 +387,7 @@ async function loadTraces() {
           <td><code>${esc(t.trace_id)}</code></td>
         </tr>`;
       })
-      .join("") || `<tr><td colspan="6" class="muted">No OTLP traces recorded yet (send requests to the app!).</td></tr>`;
+      .join("") || `<tr><td colspan="6" class="muted">No OTLP traces recorded yet.</td></tr>`;
 }
 
 function renderSqlBanner(containerId, sqlText) {
@@ -282,7 +400,7 @@ function renderSqlBanner(containerId, sqlText) {
   box.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
       <div>
-        <strong>One-Time Supabase Setup Needed:</strong> Run <code>server/sql/control_plane.sql</code> in your Supabase Dashboard -> SQL Editor so Feature Flags & Access Rules persist in the database.
+        <strong>One-Time Supabase Setup Needed:</strong> Run <code>server/sql/control_plane.sql</code> in Supabase Dashboard -> SQL Editor so Feature Flags & Access Rules persist in Postgres.
       </div>
       <button type="button" class="btn btn-primary" id="${containerId}-copy">Copy SQL</button>
     </div>
@@ -387,6 +505,17 @@ async function loadDatabase() {
     .join("");
 }
 
+async function loadSecurityInfo() {
+  const { data } = await api("/api/ui/security/info");
+  el("security-summary").innerHTML = `
+    <div class="uptime-row"><span>Admin Username</span><code>${esc(data.username)}</code></div>
+    <div class="uptime-row"><span>Secret Key Prefix</span><code>${esc(data.secret_key_prefix)}</code></div>
+    <div class="uptime-row"><span>Key Version</span><code>v${esc(data.key_version)}</code></div>
+    <div class="uptime-row"><span>Brute-Force Protection</span><span>${esc(data.lockout_policy)}</span></div>
+    <div class="uptime-row"><span>Required Factors</span><span>${esc((data.auth_factors || []).join(" + "))}</span></div>
+  `;
+}
+
 async function runEdgeAudit() {
   el("edge-audit-results").innerHTML = `<span class="muted">Running live probe...</span>`;
   const { data } = await api("/api/ui/edge-audit");
@@ -420,13 +549,18 @@ async function boot() {
     el("login-error").classList.add("hidden");
     const { ok, data } = await api("/api/ui/login", {
       method: "POST",
-      body: JSON.stringify({ admin_key: el("admin-key-input").value }),
+      body: JSON.stringify({
+        username: el("username-input").value,
+        password: el("password-input").value,
+        secret_key: el("secret-key-input").value,
+      }),
     });
     if (ok && data.authenticated) {
-      el("admin-key-input").value = "";
-      showApp();
+      el("password-input").value = "";
+      el("secret-key-input").value = "";
+      showApp(data.username);
     } else {
-      el("login-error").textContent = data.error || "Invalid admin key";
+      el("login-error").textContent = data.error || "Invalid login credentials";
       el("login-error").classList.remove("hidden");
     }
   });
@@ -441,11 +575,55 @@ async function boot() {
   });
 
   el("refresh-now-btn").addEventListener("click", loadActiveTab);
+  el("mode-console-btn").addEventListener("click", () => setLogsViewMode("console"));
+  el("mode-table-btn").addEventListener("click", () => setLogsViewMode("table"));
   el("logs-apply-btn").addEventListener("click", loadLogs);
+  el("events-refresh-btn").addEventListener("click", loadEvents);
+  el("events-category-filter").addEventListener("change", loadEvents);
   el("traces-apply-btn").addEventListener("click", loadTraces);
   el("traces-clear-btn").addEventListener("click", () => {
     el("traces-filter").value = "";
     loadTraces();
+  });
+
+  el("rotate-key-btn").addEventListener("click", async () => {
+    const { ok, data } = await api("/api/ui/security/rotate-key", { method: "POST" });
+    if (!ok) {
+      showAlert(data.error || "Failed to rotate secret key");
+      return;
+    }
+    el("rotated-key-value").textContent = data.new_secret_key;
+    el("rotated-key-box").classList.remove("hidden");
+    loadSecurityInfo();
+  });
+
+  el("copy-rotated-key-btn").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(el("rotated-key-value").textContent);
+    el("copy-rotated-key-btn").textContent = "Copied!";
+  });
+
+  el("update-creds-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = el("creds-update-msg");
+    const { ok, data } = await api("/api/ui/security/update-credentials", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: el("sec-curr-password").value,
+        current_secret_key: el("sec-curr-key").value,
+        new_username: el("sec-new-user").value,
+        new_password: el("sec-new-password").value,
+      }),
+    });
+    if (!ok) {
+      msg.textContent = data.error || "Update failed";
+      msg.style.color = "#fca5a5";
+    } else {
+      msg.textContent = `Updated username to '${data.username}' (v${data.key_version})`;
+      msg.style.color = "#34d399";
+      el("logged-user-badge").textContent = `Admin: ${data.username} (3FA)`;
+      el("update-creds-form").reset();
+      loadSecurityInfo();
+    }
   });
 
   el("create-flag-form").addEventListener("submit", async (e) => {
@@ -512,17 +690,17 @@ async function boot() {
     if (el("auto-refresh-toggle").checked) {
       autoRefreshTimer = setInterval(() => {
         if (!el("app-shell").classList.contains("hidden") &&
-            ["overview", "analytics", "logs", "traces"].includes(currentTab)) {
+            ["overview", "analytics", "logs", "events", "traces"].includes(currentTab)) {
           loadActiveTab();
         }
-      }, 5000);
+      }, 3000);
     }
   };
   el("auto-refresh-toggle").addEventListener("change", setupRefresh);
   setupRefresh();
 
   const { data } = await api("/api/ui/session");
-  if (data.authenticated) showApp();
+  if (data.authenticated) showApp(data.username);
   else showLogin();
 }
 

@@ -1,25 +1,29 @@
-# Standalone local observability overlay for `dotnet run` + `npm run dev` on host.
-# Stores persistent data in `./.local-data/` (on `/home`) instead of `/var/lib/docker/volumes`.
+# Local observability overlay when running backup Grafana/Prometheus/Loki/Tempo
+# from `server/` alongside `docker-compose.yml` (or standalone with `--env-file`).
 services:
+  otel-collector:
+    volumes:
+      - ./backup-grafana-stack/observability/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+
   prometheus:
     volumes:
-      - ./observability/prometheus.local.yml:/etc/prometheus/prometheus.yml:ro
+      - ./backup-grafana-stack/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./.local-data/prometheus:/prometheus
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
   loki:
     volumes:
-      - ./observability/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - ./backup-grafana-stack/observability/loki-config.yaml:/etc/loki/local-config.yaml:ro
       - ./.local-data/loki:/loki
 
   tempo:
     volumes:
-      - ./observability/tempo.yaml:/etc/tempo.yaml:ro
+      - ./backup-grafana-stack/observability/tempo.yaml:/etc/tempo.yaml:ro
       - ./.local-data/tempo:/var/tempo
 
   grafana:
     volumes:
       - ./.local-data/grafana:/var/lib/grafana
-      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./backup-grafana-stack/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./backup-grafana-stack/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro

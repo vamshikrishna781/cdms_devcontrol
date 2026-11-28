@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """
 DCMS DevControl Server (`cdms_devcontrol`) — Self-Hosted Observability, Access,
-Database & Feature Flag Control Plane.
+Database, Events & Hardened 3-Factor Admin Control Plane.
 
-Runs on Python 3 standard library only (zero pip dependencies):
-- Serves our custom DevControl Web UI (`server/devcontrol-app/public/`)
-- Accepts OpenTelemetry OTLP/HTTP JSON traces on `POST /v1/traces`
-- Polls backend `/api/devcontrol/metrics-summary` & `/health/ready` into SQLite
-- Proxies Access Rules, Feature Flags, Database Stats, Logs, and Edge CDN/Security Audits
+Zero external pip dependencies (Python 3 stdlib + SQLite only).
 """
 
 from __future__ import annotations
@@ -21,6 +17,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
 import time
@@ -67,13 +64,49 @@ PUBLIC_FRONTEND_URL = (
     or os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")[0].strip()
     or "http://localhost:8080"
 ).rstrip("/")
-ADMIN_KEY = os.getenv("DEVCONTROL_ADMIN_KEY", "admin123").strip() or "admin123"
+
+# Backend machine-to-machine key for calling /api/devcontrol/*
+BACKEND_ADMIN_KEY = os.getenv("DEVCONTROL_ADMIN_KEY", "admin123").strip() or "admin123"
+# Initial 3-factor UI admin defaults (can be rotated/changed inside Control Panel)
+INIT_ADMIN_USER = os.getenv("DEVCONTROL_ADMIN_USER", "admin").strip() or "admin"
+INIT_ADMIN_PASSWORD = (
+    os.getenv("DEVCONTROL_ADMIN_PASSWORD")
+    or os.getenv("GRAFANA_ADMIN_PASSWORD")
+    or "admin123"
+).strip() or "admin123"
+INIT_SECRET_KEY = os.getenv("DEVCONTROL_UI_SECRET_KEY") or BACKEND_ADMIN_KEY
+
 DB_PATH = Path(
     os.getenv("DEVCONTROL_DB_PATH") or str(SERVER_ROOT / ".local-data" / "devcontrol.db")
 )
-SESSION_SECRET = hashlib.sha256(f"dcms-ui:{ADMIN_KEY}".encode("utf-8")).digest()
+SESSION_HMAC_KEY = hashlib.sha256(
+    f"dcms-session:{BACKEND_ADMIN_KEY}:{DB_PATH}".encode("utf-8")
+).digest()
 
 DB_LOCK = threading.Lock()
+AUTH_LOCK = threading.Lock()
+FAILED_LOGINS: dict[str, list[float]] = {}
+MAX_FAILED_ATTEMPTS = 5
+LOCKOUT_SECONDS = 900  # 15 minutes
+
+
+def pbkdf2_hash(secret_value: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", secret_value.encode("utf-8"), salt, 260_000)
+    return f"{salt.hex()}:{dk.hex()}"
+
+
+def pbkdf2_verify(secret_value: str, stored_hash: str) -> bool:
+    if not stored_hash or ":" not in stored_hash:
+        return False
+    salt_hex, dk_hex = stored_hash.split(":", 1)
+    try:
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+    except ValueError:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", secret_value.encode("utf-8"), salt, 260_000)
+    return hmac.compare_digest(actual, expected)
 
 
 def init_db() -> None:
@@ -123,8 +156,59 @@ def init_db() -> None:
                 detail TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_uptime_ts ON uptime_checks(ts_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS system_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT NOT NULL,
+                category TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT,
+                actor TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_ts ON system_events(ts_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS admin_auth (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                username TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                secret_key_hash TEXT NOT NULL,
+                secret_key_prefix TEXT NOT NULL,
+                key_version INTEGER NOT NULL DEFAULT 1,
+                updated_at_utc TEXT NOT NULL
+            );
             """
         )
+
+        existing = conn.execute("SELECT id FROM admin_auth WHERE id = 1").fetchone()
+        if existing is None:
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            prefix = INIT_SECRET_KEY[:6] + "***" if len(INIT_SECRET_KEY) >= 6 else "***"
+            conn.execute(
+                """
+                INSERT INTO admin_auth (id, username, password_hash, secret_key_hash, secret_key_prefix, key_version, updated_at_utc)
+                VALUES (1, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    INIT_ADMIN_USER,
+                    pbkdf2_hash(INIT_ADMIN_PASSWORD),
+                    pbkdf2_hash(INIT_SECRET_KEY),
+                    prefix,
+                    now_iso,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO system_events (ts_utc, category, severity, title, detail, actor) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    now_iso,
+                    "SYSTEM",
+                    "INFO",
+                    "DCMS DevControl initialized",
+                    f"3-factor admin authentication armed for user '{INIT_ADMIN_USER}'",
+                    "system",
+                ),
+            )
+            conn.commit()
 
 
 def db_query(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -140,30 +224,80 @@ def db_execute(sql: str, params: tuple[Any, ...] = ()) -> None:
         conn.commit()
 
 
-def sign_token(ts: int) -> str:
-    msg = str(ts).encode("utf-8")
-    sig = hmac.new(SESSION_SECRET, msg, hashlib.sha256).hexdigest()
-    return f"{ts}.{sig}"
+def record_event(category: str, severity: str, title: str, detail: str = "", actor: str = "system") -> None:
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    db_execute(
+        "INSERT INTO system_events (ts_utc, category, severity, title, detail, actor) VALUES (?, ?, ?, ?, ?, ?)",
+        (now_iso, category.upper(), severity.upper(), title, detail, actor),
+    )
+    db_execute(
+        "DELETE FROM system_events WHERE id NOT IN (SELECT id FROM system_events ORDER BY id DESC LIMIT 1000)"
+    )
 
 
-def verify_token(token: str | None) -> bool:
-    if not token or "." not in token:
-        return False
-    ts_str, sig = token.split(".", 1)
-    if not ts_str.isdigit():
-        return False
-    expected = hmac.new(SESSION_SECRET, ts_str.encode("utf-8"), hashlib.sha256).hexdigest()
+def get_admin_record() -> dict[str, Any]:
+    rows = db_query("SELECT * FROM admin_auth WHERE id = 1")
+    if not rows:
+        raise RuntimeError("admin_auth missing")
+    return rows[0]
+
+
+def sign_token(username: str, key_version: int) -> str:
+    ts = int(time.time())
+    payload = f"{ts}:{key_version}:{username}"
+    sig = hmac.new(SESSION_HMAC_KEY, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}:{sig}"
+
+
+def verify_token(token: str | None) -> tuple[bool, str | None]:
+    if not token or token.count(":") != 3:
+        return False, None
+    ts_str, ver_str, username, sig = token.split(":", 3)
+    if not (ts_str.isdigit() and ver_str.isdigit()):
+        return False, None
+    payload = f"{ts_str}:{ver_str}:{username}"
+    expected = hmac.new(SESSION_HMAC_KEY, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
-        return False
+        return False, None
     age = int(time.time()) - int(ts_str)
-    return 0 <= age <= 86400 * 7
+    if not (0 <= age <= 86400 * 7):
+        return False, None
+    admin = get_admin_record()
+    if int(ver_str) != int(admin["key_version"]) or not hmac.compare_digest(username, admin["username"]):
+        return False, None
+    return True, username
+
+
+def check_login_lockout(client_ip: str) -> tuple[bool, int]:
+    now = time.time()
+    with AUTH_LOCK:
+        attempts = [t for t in FAILED_LOGINS.get(client_ip, []) if now - t < LOCKOUT_SECONDS]
+        FAILED_LOGINS[client_ip] = attempts
+        if len(attempts) >= MAX_FAILED_ATTEMPTS:
+            remaining = int(LOCKOUT_SECONDS - (now - attempts[0]))
+            return True, max(1, remaining)
+        return False, 0
+
+
+def register_failed_login(client_ip: str) -> int:
+    now = time.time()
+    with AUTH_LOCK:
+        attempts = [t for t in FAILED_LOGINS.get(client_ip, []) if now - t < LOCKOUT_SECONDS]
+        attempts.append(now)
+        FAILED_LOGINS[client_ip] = attempts
+        return len(attempts)
+
+
+def clear_failed_logins(client_ip: str) -> None:
+    with AUTH_LOCK:
+        FAILED_LOGINS.pop(client_ip, None)
 
 
 def backend_call(method: str, path: str, payload: Any = None, timeout: int = 12) -> tuple[int, Any]:
     url = f"{BACKEND_API_URL}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
-        "X-DevControl-Key": ADMIN_KEY,
+        "X-DevControl-Key": BACKEND_ADMIN_KEY,
         "Accept": "application/json",
         "User-Agent": "dcms-devcontrol-ui/1.0",
     }
@@ -292,7 +426,6 @@ def ingest_otlp_traces(payload: dict[str, Any]) -> int:
             """,
             rows,
         )
-        # Retain newest 5,000 spans
         conn.execute(
             "DELETE FROM traces WHERE id NOT IN (SELECT id FROM traces ORDER BY id DESC LIMIT 5000)"
         )
@@ -302,6 +435,7 @@ def ingest_otlp_traces(payload: dict[str, Any]) -> int:
 
 def background_collector_loop(stop_event: threading.Event) -> None:
     tick = 0
+    last_backend_ok: bool | None = None
     while not stop_event.is_set():
         now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
         try:
@@ -341,16 +475,28 @@ def background_collector_loop(stop_event: threading.Event) -> None:
             db_execute(
                 "DELETE FROM uptime_checks WHERE id NOT IN (SELECT id FROM uptime_checks ORDER BY id DESC LIMIT 500)"
             )
+            if last_backend_ok is not None and probe_be["ok"] != last_backend_ok:
+                if probe_be["ok"]:
+                    record_event("UPTIME", "INFO", "Backend recovered healthy", f"HTTP {probe_be['status_code']} ({probe_be['latency_ms']}ms)")
+                else:
+                    record_event("UPTIME", "ERROR", "Backend health degraded", detail)
+            elif last_backend_ok is None:
+                record_event("SYSTEM", "INFO", "DevControl monitoring active", f"Connected to {BACKEND_API_URL} (ok={probe_be['ok']})")
+            last_backend_ok = probe_be["ok"]
 
         tick += 1
         stop_event.wait(15)
 
 
 class DevControlHandler(BaseHTTPRequestHandler):
-    server_version = "DCMS-DevControl/1.0"
+    server_version = "DCMS-DevControl/2.0"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def _client_ip(self) -> str:
+        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return fwd or (self.client_address[0] if self.client_address else "unknown")
 
     def _send_json(self, status: int, data: Any, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(data).encode("utf-8")
@@ -371,21 +517,23 @@ class DevControlHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
-    def _is_authenticated(self) -> bool:
+    def _current_user(self) -> str | None:
         raw_cookie = self.headers.get("Cookie", "")
         jar = cookies.SimpleCookie()
         try:
             jar.load(raw_cookie)
         except Exception:
-            return False
+            return None
         morsel = jar.get("dcms_devcontrol_session")
-        return verify_token(morsel.value if morsel else None)
+        ok, username = verify_token(morsel.value if morsel else None)
+        return username if ok else None
 
-    def _require_auth(self) -> bool:
-        if self._is_authenticated():
-            return True
+    def _require_auth(self) -> str | None:
+        user = self._current_user()
+        if user:
+            return user
         self._send_json(401, {"error": "Authentication required"})
-        return False
+        return None
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -397,16 +545,17 @@ class DevControlHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ui/session":
-            self._send_json(200, {"authenticated": self._is_authenticated()})
+            user = self._current_user()
+            self._send_json(200, {"authenticated": user is not None, "username": user})
             return
 
         if path.startswith("/api/ui/"):
-            if not self._require_auth():
+            user = self._require_auth()
+            if not user:
                 return
-            self._handle_ui_get(path, qs)
+            self._handle_ui_get(path, qs, user)
             return
 
-        # Serve static UI files
         rel = path.lstrip("/") or "index.html"
         file_path = (PUBLIC_DIR / rel).resolve()
         if not str(file_path).startswith(str(PUBLIC_DIR.resolve())) or not file_path.is_file():
@@ -414,7 +563,10 @@ class DevControlHandler(BaseHTTPRequestHandler):
         content = file_path.read_bytes()
         ctype = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
         self.send_response(200)
-        self.send_header("Content-Type", f"{ctype}; charset=utf-8" if ctype.startswith("text/") or ctype.endswith("javascript") else ctype)
+        self.send_header(
+            "Content-Type",
+            f"{ctype}; charset=utf-8" if ctype.startswith("text/") or ctype.endswith("javascript") else ctype,
+        )
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
@@ -423,7 +575,6 @@ class DevControlHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        # OpenTelemetry OTLP trace ingest (open on local/internal Docker network)
         if path == "/v1/traces":
             try:
                 body = self._read_json_body()
@@ -434,15 +585,54 @@ class DevControlHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ui/login":
+            client_ip = self._client_ip()
+            locked, remaining = check_login_lockout(client_ip)
+            if locked:
+                self._send_json(
+                    429,
+                    {"error": f"Too many failed attempts. Locked for {remaining}s."},
+                )
+                return
             try:
                 body = self._read_json_body()
-                key = str(body.get("admin_key") or "").strip()
-                if not hmac.compare_digest(key, ADMIN_KEY):
-                    self._send_json(401, {"error": "Invalid DEVCONTROL_ADMIN_KEY"})
+                username = str(body.get("username") or "").strip()
+                password = str(body.get("password") or "")
+                secret_key = str(body.get("secret_key") or "").strip()
+
+                admin = get_admin_record()
+                u_ok = hmac.compare_digest(username, admin["username"])
+                p_ok = pbkdf2_verify(password, admin["password_hash"])
+                k_ok = pbkdf2_verify(secret_key, admin["secret_key_hash"])
+
+                if not (u_ok and p_ok and k_ok):
+                    fails = register_failed_login(client_ip)
+                    if fails >= MAX_FAILED_ATTEMPTS:
+                        record_event(
+                            "SECURITY",
+                            "WARN",
+                            "Admin login brute-force lockout triggered",
+                            f"IP {client_ip} locked for 15 minutes after {fails} failed 3-factor attempts",
+                            actor=client_ip,
+                        )
+                    else:
+                        record_event(
+                            "SECURITY",
+                            "WARN",
+                            "Failed admin login attempt",
+                            f"Attempt {fails}/{MAX_FAILED_ATTEMPTS} from {client_ip}",
+                            actor=username or "unknown",
+                        )
+                    self._send_json(
+                        401,
+                        {"error": f"Invalid username, password, or secret key ({fails}/{MAX_FAILED_ATTEMPTS} attempts)"},
+                    )
                     return
-                token = sign_token(int(time.time()))
-                cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
-                self._send_json(200, {"authenticated": True}, {"Set-Cookie": cookie_val})
+
+                clear_failed_logins(client_ip)
+                token = sign_token(admin["username"], int(admin["key_version"]))
+                cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
+                record_event("SECURITY", "INFO", "Admin logged into DevControl", f"IP {client_ip}", actor=admin["username"])
+                self._send_json(200, {"authenticated": True, "username": admin["username"]}, {"Set-Cookie": cookie_val})
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
             return
@@ -451,25 +641,74 @@ class DevControlHandler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {"authenticated": False},
-                {"Set-Cookie": "dcms_devcontrol_session=; Path=/; HttpOnly; Max-Age=0"},
+                {"Set-Cookie": "dcms_devcontrol_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"},
             )
             return
 
-        if not self._require_auth():
+        actor = self._require_auth()
+        if not actor:
+            return
+
+        if path == "/api/ui/security/rotate-key":
+            new_secret = f"dcms_sec_{secrets.token_urlsafe(32)}"
+            prefix = new_secret[:12] + "***"
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            admin = get_admin_record()
+            new_ver = int(admin["key_version"]) + 1
+            db_execute(
+                "UPDATE admin_auth SET secret_key_hash = ?, secret_key_prefix = ?, key_version = ?, updated_at_utc = ? WHERE id = 1",
+                (pbkdf2_hash(new_secret), prefix, new_ver, now_iso),
+            )
+            token = sign_token(admin["username"], new_ver)
+            cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
+            record_event("SECURITY", "INFO", "Admin Secret Key rotated", f"New key prefix {prefix} (v{new_ver}); prior sessions revoked", actor=actor)
+            self._send_json(
+                200,
+                {"new_secret_key": new_secret, "key_version": new_ver, "secret_key_prefix": prefix},
+                {"Set-Cookie": cookie_val},
+            )
+            return
+
+        if path == "/api/ui/security/update-credentials":
+            body = self._read_json_body()
+            curr_pw = str(body.get("current_password") or "")
+            curr_key = str(body.get("current_secret_key") or "").strip()
+            new_user = str(body.get("new_username") or "").strip()
+            new_pw = str(body.get("new_password") or "")
+            admin = get_admin_record()
+            if not (pbkdf2_verify(curr_pw, admin["password_hash"]) and pbkdf2_verify(curr_key, admin["secret_key_hash"])):
+                self._send_json(403, {"error": "Current password or secret key is incorrect"})
+                return
+            if not new_user or len(new_pw) < 8:
+                self._send_json(400, {"error": "Username required and new password must be at least 8 characters"})
+                return
+            new_ver = int(admin["key_version"]) + 1
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            db_execute(
+                "UPDATE admin_auth SET username = ?, password_hash = ?, key_version = ?, updated_at_utc = ? WHERE id = 1",
+                (new_user, pbkdf2_hash(new_pw), new_ver, now_iso),
+            )
+            token = sign_token(new_user, new_ver)
+            cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
+            record_event("SECURITY", "INFO", "Admin username/password updated", f"Updated to '{new_user}' (v{new_ver})", actor=actor)
+            self._send_json(200, {"updated": True, "username": new_user, "key_version": new_ver}, {"Set-Cookie": cookie_val})
             return
 
         if path.startswith("/api/ui/flags/"):
             flag_key = urllib.parse.unquote(path[len("/api/ui/flags/") :])
             body = self._read_json_body()
+            enabled = bool(body.get("enabled", True))
             code, resp = backend_call(
                 "PUT",
                 f"/api/devcontrol/feature-flags/{urllib.parse.quote(flag_key)}",
                 {
-                    "Enabled": bool(body.get("enabled", True)),
+                    "Enabled": enabled,
                     "Description": body.get("description"),
-                    "UpdatedBy": "devcontrol-ui",
+                    "UpdatedBy": actor,
                 },
             )
+            if code == 200:
+                record_event("FLAG", "INFO", f"Feature flag '{flag_key}' -> {enabled}", "", actor=actor)
             self._send_json(code, resp)
             return
 
@@ -482,14 +721,17 @@ class DevControlHandler(BaseHTTPRequestHandler):
                     "RuleType": body.get("rule_type"),
                     "TargetValue": body.get("target_value"),
                     "Reason": body.get("reason") or "Blocked from DevControl UI",
-                    "CreatedBy": "devcontrol-ui",
+                    "CreatedBy": actor,
                 },
             )
+            if code in (200, 201):
+                record_event("SECURITY", "WARN", f"Access rule added: {body.get('rule_type')}", f"Target={body.get('target_value')}", actor=actor)
             self._send_json(code, resp)
             return
 
         if path == "/api/ui/cache-refresh":
             code, resp = backend_call("POST", "/api/devcontrol/cache/refresh")
+            record_event("SYSTEM", "INFO", "Backend policy cache flushed", "", actor=actor)
             self._send_json(code, resp)
             return
 
@@ -503,8 +745,10 @@ class DevControlHandler(BaseHTTPRequestHandler):
             try:
                 req = urllib.request.Request(hook_url, method="POST")
                 with urllib.request.urlopen(req, timeout=15) as resp:
+                    record_event("DEPLOY", "INFO", f"Triggered {target} deploy hook", f"HTTP {resp.status}", actor=actor)
                     self._send_json(200, {"triggered": target, "status": resp.status})
             except Exception as exc:
+                record_event("DEPLOY", "ERROR", f"Deploy hook failed for {target}", str(exc), actor=actor)
                 self._send_json(502, {"error": str(exc)})
             return
 
@@ -513,16 +757,19 @@ class DevControlHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if not self._require_auth():
+        actor = self._require_auth()
+        if not actor:
             return
         if path.startswith("/api/ui/access/"):
             rule_id = urllib.parse.quote(path[len("/api/ui/access/") :])
             code, resp = backend_call("DELETE", f"/api/devcontrol/access-rules/{rule_id}")
+            if code == 200:
+                record_event("SECURITY", "INFO", "Access rule removed", f"Rule ID={rule_id}", actor=actor)
             self._send_json(code, resp)
             return
         self._send_json(404, {"error": "Unknown route"})
 
-    def _handle_ui_get(self, path: str, qs: dict[str, list[str]]) -> None:
+    def _handle_ui_get(self, path: str, qs: dict[str, list[str]], actor: str) -> None:
         if path == "/api/ui/overview":
             m_code, metrics = backend_call("GET", "/api/devcontrol/metrics-summary")
             s_code, status = backend_call("GET", "/api/devcontrol/status")
@@ -569,6 +816,51 @@ class DevControlHandler(BaseHTTPRequestHandler):
             self._send_json(code, resp)
             return
 
+        if path == "/api/ui/console-logs":
+            limit = qs.get("limit", ["200"])[0]
+            level = qs.get("level", [""])[0]
+            search = qs.get("search", [""])[0]
+            query = urllib.parse.urlencode({"limit": limit, "level": level, "search": search})
+            c_code, console_resp = backend_call("GET", f"/api/devcontrol/console-logs?{query}")
+            r_code, req_resp = backend_call(
+                "GET",
+                f"/api/devcontrol/logs?{urllib.parse.urlencode({'limit': limit, 'status': '4xx+' if level == 'ERROR' else '', 'search': search})}",
+            )
+            self._send_json(
+                c_code if c_code == 200 else r_code,
+                {
+                    "console_logs": console_resp.get("logs", []) if c_code == 200 else [],
+                    "http_logs": req_resp.get("logs", []) if r_code == 200 else [],
+                },
+            )
+            return
+
+        if path == "/api/ui/events":
+            cat = qs.get("category", [""])[0].strip().upper()
+            if cat:
+                events = db_query(
+                    "SELECT * FROM system_events WHERE category = ? ORDER BY id DESC LIMIT 150", (cat,)
+                )
+            else:
+                events = db_query("SELECT * FROM system_events ORDER BY id DESC LIMIT 150")
+            self._send_json(200, {"events": events})
+            return
+
+        if path == "/api/ui/security/info":
+            admin = get_admin_record()
+            self._send_json(
+                200,
+                {
+                    "username": admin["username"],
+                    "secret_key_prefix": admin["secret_key_prefix"],
+                    "key_version": admin["key_version"],
+                    "updated_at_utc": admin["updated_at_utc"],
+                    "lockout_policy": f"{MAX_FAILED_ATTEMPTS} failed attempts -> {LOCKOUT_SECONDS // 60} min IP lockout",
+                    "auth_factors": ["Username", "PBKDF2 Password", "Rotatable Secret Key"],
+                },
+            )
+            return
+
         if path == "/api/ui/traces":
             tid = qs.get("trace_id", [""])[0].strip()
             if tid:
@@ -576,9 +868,7 @@ class DevControlHandler(BaseHTTPRequestHandler):
                     "SELECT * FROM traces WHERE trace_id = ? ORDER BY start_time_utc ASC", (tid,)
                 )
             else:
-                rows = db_query(
-                    "SELECT * FROM traces ORDER BY id DESC LIMIT 120"
-                )
+                rows = db_query("SELECT * FROM traces ORDER BY id DESC LIMIT 120")
             self._send_json(200, {"traces": rows})
             return
 
@@ -640,6 +930,7 @@ class DevControlHandler(BaseHTTPRequestHandler):
                 "referrer-policy",
                 "permissions-policy",
             ]
+
             def summarize(p: dict[str, Any]) -> dict[str, Any]:
                 hdrs = p.get("headers") or {}
                 return {
@@ -651,6 +942,7 @@ class DevControlHandler(BaseHTTPRequestHandler):
                     "cache_control": hdrs.get("cache-control"),
                     "cdn_server": hdrs.get("server") or hdrs.get("cf-ray") or hdrs.get("x-vercel-id") or "origin",
                 }
+
             self._send_json(
                 200,
                 {

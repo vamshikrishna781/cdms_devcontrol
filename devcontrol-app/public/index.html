@@ -9,14 +9,18 @@
 <body>
   <div id="login-view" class="login-screen hidden">
     <div class="login-card">
-      <div class="brand-badge">DCMS DEVCONTROL</div>
+      <div class="brand-badge">DCMS DEVCONTROL · 3-FACTOR AUTH</div>
       <h1>Control & Observability Center</h1>
-      <p class="muted">Enter your <code>DEVCONTROL_ADMIN_KEY</code> (from <code>server/.env</code>) to manage logs, traces, speed insights, feature flags, firewall rules, and database state.</p>
+      <p class="muted">Requires <strong>Username</strong>, <strong>Password</strong>, and your generated <strong>Secret Key</strong> (locked after 5 failed attempts). Initial defaults come from <code>server/.env</code>.</p>
       <form id="login-form">
-        <label for="admin-key-input">Admin Access Key</label>
-        <input id="admin-key-input" type="password" placeholder="e.g. admin123" autocomplete="current-password" required />
+        <label for="username-input">Admin Username</label>
+        <input id="username-input" type="text" placeholder="admin" autocomplete="username" required />
+        <label for="password-input">Admin Password</label>
+        <input id="password-input" type="password" placeholder="Password" autocomplete="current-password" required />
+        <label for="secret-key-input">Secret Key</label>
+        <input id="secret-key-input" type="password" placeholder="Secret Key (rotatable inside panel)" autocomplete="off" required />
         <div id="login-error" class="error-banner hidden"></div>
-        <button type="submit" class="btn btn-primary btn-full">Unlock Control Center</button>
+        <button type="submit" class="btn btn-primary btn-full">Verify & Unlock</button>
       </form>
     </div>
   </div>
@@ -25,16 +29,18 @@
     <aside class="sidebar">
       <div class="sidebar-header">
         <div class="brand-badge">DCMS DEVCONTROL</div>
-        <div class="brand-sub">Unified Ops & Control</div>
+        <div class="brand-sub" id="logged-user-badge">3-Factor Protected</div>
       </div>
       <nav class="nav-list" id="nav-list">
         <button class="nav-item active" data-tab="overview">Overview & Health</button>
         <button class="nav-item" data-tab="analytics">Speed Insights & Analytics</button>
         <button class="nav-item" data-tab="logs">Logs Explorer</button>
+        <button class="nav-item" data-tab="events">Events</button>
         <button class="nav-item" data-tab="traces">Distributed Traces</button>
         <button class="nav-item" data-tab="flags">Feature Flags</button>
         <button class="nav-item" data-tab="firewall">Firewall & Access</button>
         <button class="nav-item" data-tab="database">Database Control</button>
+        <button class="nav-item" data-tab="security">Admin Security & Keys</button>
         <button class="nav-item" data-tab="edge">CDN, Edge & CI/CD</button>
       </nav>
       <div class="sidebar-footer">
@@ -53,7 +59,7 @@
         <div class="topbar-actions">
           <label class="toggle-inline">
             <input type="checkbox" id="auto-refresh-toggle" checked />
-            <span>Auto-refresh (5s)</span>
+            <span>Auto-refresh (3s)</span>
           </label>
           <button id="refresh-now-btn" class="btn btn-secondary">Refresh</button>
         </div>
@@ -120,26 +126,59 @@
         </div>
       </section>
 
-      <!-- TAB: LOGS EXPLORER -->
+      <!-- TAB: LOGS EXPLORER (TABLE + LIVE CONSOLE VIEW) -->
       <section id="tab-logs" class="tab-panel">
         <div class="card">
           <div class="toolbar">
-            <input id="logs-search" type="search" placeholder="Filter by route, IP, trace ID, or method..." />
+            <div class="view-switch">
+              <button id="mode-console-btn" class="btn btn-primary">Console Logs View</button>
+              <button id="mode-table-btn" class="btn btn-secondary">HTTP Table View</button>
+            </div>
+            <input id="logs-search" type="search" placeholder="Search path, error, device, IP, trace ID..." />
             <select id="logs-status-filter">
-              <option value="">All Status Codes</option>
-              <option value="4xx+">4xx & 5xx Errors</option>
-              <option value="5xx">5xx Server Errors Only</option>
+              <option value="">All Levels / Statuses</option>
+              <option value="ERROR">Errors Only (4xx / 5xx / Exceptions)</option>
+              <option value="WARN">Warnings & Errors</option>
+              <option value="5xx">5xx Critical Only</option>
             </select>
-            <button id="logs-apply-btn" class="btn btn-primary">Filter</button>
+            <label class="toggle-inline">
+              <input type="checkbox" id="console-autoscroll" checked />
+              <span>Tail Latest</span>
+            </label>
+            <button id="logs-apply-btn" class="btn btn-secondary">Apply</button>
           </div>
-          <div class="table-wrap">
+
+          <div id="logs-console-pane" class="console-terminal">
+            <div class="muted small">Loading live application & HTTP stream...</div>
+          </div>
+
+          <div id="logs-table-pane" class="table-wrap hidden">
             <table>
               <thead>
-                <tr><th>Time (UTC)</th><th>Status</th><th>Method & Path</th><th>Duration</th><th>Client IP</th><th>Trace ID</th></tr>
+                <tr><th>Time (UTC)</th><th>Status</th><th>Method & Path</th><th>Duration</th><th>Device / Client</th><th>IP</th><th>Trace ID</th></tr>
               </thead>
               <tbody id="logs-tbody"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- TAB: EVENTS -->
+      <section id="tab-events" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <h3 style="margin:0;margin-right:auto;">Platform & Security Events</h3>
+            <select id="events-category-filter">
+              <option value="">All Categories</option>
+              <option value="SECURITY">Security & Auth</option>
+              <option value="FLAG">Feature Flags</option>
+              <option value="UPTIME">Uptime Transitions</option>
+              <option value="DEPLOY">Deploys</option>
+              <option value="SYSTEM">System</option>
+            </select>
+            <button id="events-refresh-btn" class="btn btn-secondary">Reload</button>
+          </div>
+          <div id="events-list" class="events-stack"></div>
         </div>
       </section>
 
@@ -233,6 +272,43 @@
               </thead>
               <tbody id="db-tables-tbody"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: ADMIN SECURITY & SECRET KEY GENERATOR -->
+      <section id="tab-security" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>3-Factor Secret Key Generator</h3>
+              <span class="pill pill-ok">PBKDF2-SHA256 · 260k rounds</span>
+            </div>
+            <div id="security-summary" class="stack-gap muted small">Loading security profile...</div>
+            <div style="margin-top:14px;">
+              <button id="rotate-key-btn" class="btn btn-primary">Generate New Unhackable Secret Key</button>
+            </div>
+            <div id="rotated-key-box" class="secret-reveal hidden">
+              <div class="small"><strong>Copy & save your new Secret Key now (shown once!):</strong></div>
+              <div class="secret-row">
+                <code id="rotated-key-value"></code>
+                <button id="copy-rotated-key-btn" class="btn btn-secondary">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Change Admin Username & Password</h3>
+            </div>
+            <form id="update-creds-form" class="stack-gap">
+              <input id="sec-curr-password" type="password" placeholder="Current password" required />
+              <input id="sec-curr-key" type="password" placeholder="Current secret key" required />
+              <input id="sec-new-user" type="text" placeholder="New username (e.g. vamshi_admin)" required />
+              <input id="sec-new-password" type="password" placeholder="New strong password (min 8 chars)" required />
+              <button type="submit" class="btn btn-secondary">Update Credentials</button>
+              <div id="creds-update-msg" class="small muted"></div>
+            </form>
           </div>
         </div>
       </section>

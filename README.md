@@ -10,14 +10,14 @@ Custom all-in-one **Observability, Speed Insights, Logs, Traces, Feature Flags, 
 
 No Grafana queries or complex dashboards needed — manage everything from **our own custom web interface** at **`http://localhost:3002`**:
 
-### Option A — Full Local Stack (App at `:8080` + DevControl UI at `:3002`)
+### Option A — Custom DCMS DevControl + Unified App (`:8080` + `:3002`)
 ```bash
 cd server
 ./local-test.sh stack-up
 ./local-test.sh smoke http://localhost:8080
 ```
 - **Web App + API**: `http://localhost:8080`
-- **DCMS DevControl Web UI**: `http://localhost:3002` (unlock with `DEVCONTROL_ADMIN_KEY` from `server/.env`, e.g. `admin123`)
+- **DCMS DevControl Web UI**: `http://localhost:3002` (3-factor login: **Username + Password + Secret Key**)
 
 ### Option B — Instant Python UI alongside `dotnet run` (`:5000`) & `npm run dev` (`:5173`)
 ```bash
@@ -26,18 +26,37 @@ cd server
 ./local-test.sh ui
 ```
 
+### Option C — Run the Previous Grafana Stack OR Run BOTH at the Same Time
+You can run **ONLY** Custom DevControl (`:3002`), **ONLY** the previous Grafana/Prometheus/Loki/Tempo stack (`:3001` / `:9090`), or **BOTH simultaneously** and switch freely:
+
+```bash
+cd server
+
+# Switch to previous Grafana + Prometheus + Loki + Tempo only:
+./local-test.sh grafana-up     # Grafana :3001 | Prometheus :9090
+./local-test.sh grafana-down
+
+# Run BOTH Custom DevControl (:3002) AND Grafana (:3001) + Prometheus (:9090) together:
+./local-test.sh both-up
+./local-test.sh both-down
+```
+
+*(Full previous observability configs remain preserved inside [`backup-grafana-stack/`](backup-grafana-stack/).)*
+
 ---
 
 ## What You Can Control Inside the Web UI (`http://localhost:3002`)
 
 1. **Overview & Health**: Live total requests, average latency chart, 4xx/5xx error counts, Supabase reachability, memory usage, and automatic 30s uptime checks.
 2. **Speed Insights & Analytics**: Real browser Core Web Vitals (`LCP`, `FCP`, `CLS`, `INP`, `TTFB`) + per-endpoint traffic & latency breakdown.
-3. **Logs Explorer**: Live searchable HTTP & error logs with clickable `Trace ID` links.
-4. **Distributed Traces**: Built-in OTLP/HTTP trace receiver (`POST /v1/traces`) storing request spans into SQLite (`devcontrol.db`).
-5. **Feature Flags**: One-click switches for `maintenance_mode`, `read_only_mode`, `registration_enabled`, `lms_enabled`, `camps_enabled`, `fallin_enabled`, `events_enabled`, `profile_edit_enabled`, plus custom flags.
-6. **Firewall & Access Control**: Block/allow IPs, users, or roles, flush backend policy cache, and track rate-limited requests.
-7. **Database Control**: Live row counts across all core Supabase tables, safe `read_only_mode` freeze button, and one-click SQL copy if `sql/control_plane.sql` hasn't been executed in Supabase yet.
-8. **CDN, Edge Audit & CI/CD**: Live security header & CDN cache audit against both Frontend & Backend URLs, plus Render/Vercel deploy hook triggers.
+3. **Logs Explorer (Console Logs View + HTTP Table View)**: Live terminal stream showing real-time application console logs, runtime errors/stacktraces, HTTP status codes, and client **Device / Browser / OS** (`User-Agent`) info, plus clickable `Trace ID` links.
+4. **Events**: Chronological operational timeline tracking deploys, uptime state changes, feature flag toggles, firewall rule changes, and admin security/lockout events.
+5. **Distributed Traces**: Built-in OTLP/HTTP trace receiver (`POST /v1/traces`) storing request spans into SQLite (`devcontrol.db`).
+6. **Feature Flags**: One-click switches for `maintenance_mode`, `read_only_mode`, `registration_enabled`, `lms_enabled`, `camps_enabled`, `fallin_enabled`, `events_enabled`, `profile_edit_enabled`, plus custom flags.
+7. **Firewall & Access Control**: Block/allow IPs, users, or roles, flush backend policy cache, and track rate-limited requests.
+8. **Database Control**: Live row counts across all core Supabase tables, safe `read_only_mode` freeze button, and one-click SQL copy if `sql/control_plane.sql` hasn't been executed in Supabase yet.
+9. **Admin Security & Keys (3-Factor Protection)**: Requires **Username + Password + Secret Key** (PBKDF2-SHA256 hashed, 5-attempt / 15-min IP brute-force lockout). Generate a new 256-bit cryptographic Secret Key or rotate credentials directly inside the panel (automatically invalidating prior sessions).
+10. **CDN, Edge Audit & CI/CD**: Live security header & CDN cache audit against both Frontend & Backend URLs, plus Render/Vercel deploy hook triggers.
 
 ---
 

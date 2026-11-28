@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local Runner & Smoke-Testing Helper for `server/` (cdms_devcontrol)
-# Modes:
-#   ./local-test.sh ui         -> Run our custom DevControl Web UI locally on :3002 (no Docker needed)
-#   ./local-test.sh stack-up   -> Run Frontend + Backend + Caddy (:8080) + DevControl UI (:3002)
-#   ./local-test.sh stack-down -> Stop Docker stack
-#   ./local-test.sh smoke      -> Test live API, security headers, Web Vitals, DevControl API & UI
+# Unified Local Test Runner for `server/` (cdms_devcontrol)
+# Lets you run:
+#   - Custom DCMS DevControl (:3002) + App (:8080)       -> `./local-test.sh stack-up`
+#   - Previous Grafana/Prometheus/Loki/Tempo (:3001/9090) -> `./local-test.sh grafana-up`
+#   - BOTH Custom DevControl AND Grafana at the same time -> `./local-test.sh both-up`
+#   - Native Python Custom UI alongside `dotnet run`       -> `./local-test.sh ui`
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
@@ -40,6 +40,24 @@ pull_image_retry() {
   return 1
 }
 
+prep_local_dirs() {
+  mkdir -p .local-data/caddy-data .local-data/caddy-config .local-data/devcontrol \
+           .local-data/prometheus .local-data/loki .local-data/tempo .local-data/grafana
+  chmod 777 .local-data/caddy-data .local-data/caddy-config .local-data/devcontrol \
+            .local-data/prometheus .local-data/loki .local-data/tempo .local-data/grafana 2>/dev/null || true
+}
+
+pull_grafana_images() {
+  for img in \
+    "prom/prometheus:v2.55.1" \
+    "grafana/loki:3.3.0" \
+    "grafana/tempo:2.6.1" \
+    "otel/opentelemetry-collector-contrib:0.114.0" \
+    "grafana/grafana:11.3.1"; do
+    pull_image_retry "${img}" || return 1
+  done
+}
+
 case "${CMD}" in
   ui)
     echo "[LOCAL] Launching DCMS DevControl Web UI at http://localhost:3002 (Ctrl+C to stop)..."
@@ -50,18 +68,59 @@ case "${CMD}" in
 
   stack-up|app-up)
     echo "[LOCAL] Starting App (:8080) + Custom DCMS DevControl Center (:3002)..."
-    mkdir -p .local-data/caddy-data .local-data/caddy-config .local-data/devcontrol
-    chmod 777 .local-data/caddy-data .local-data/caddy-config .local-data/devcontrol 2>/dev/null || true
+    prep_local_dirs
     pull_image_retry "caddy:2.8-alpine" || true
     pull_image_retry "python:3.12-alpine" || true
     docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
     echo ""
     echo "Unified App + API:       http://localhost:8080"
-    echo "DCMS DevControl Center:  http://localhost:3002  (Unlock with DEVCONTROL_ADMIN_KEY from server/.env)"
+    echo "DCMS DevControl Center:  http://localhost:3002"
     ;;
 
   stack-down|app-down)
     docker compose -f docker-compose.yml -f docker-compose.local.yml down
+    ;;
+
+  grafana-up)
+    echo "[LOCAL] Starting Previous Grafana (:3001) + Prometheus (:9090) + Loki + Tempo..."
+    prep_local_dirs
+    pull_grafana_images
+    docker compose -f backup-grafana-stack/docker-compose.observability.yml -f backup-grafana-stack/docker-compose.observability.local.yml up -d
+    echo ""
+    echo "Grafana Dashboard:  http://localhost:3001"
+    echo "Prometheus UI:      http://localhost:9090"
+    ;;
+
+  grafana-down)
+    docker compose -f backup-grafana-stack/docker-compose.observability.yml -f backup-grafana-stack/docker-compose.observability.local.yml down
+    ;;
+
+  both-up)
+    echo "[LOCAL] Starting BOTH App (:8080) + Custom DevControl (:3002) + Grafana (:3001) + Prometheus (:9090)..."
+    prep_local_dirs
+    pull_image_retry "caddy:2.8-alpine" || true
+    pull_image_retry "python:3.12-alpine" || true
+    pull_grafana_images
+    docker compose \
+      -f docker-compose.yml \
+      -f docker-compose.local.yml \
+      -f backup-grafana-stack/docker-compose.observability.yml \
+      -f backup-grafana-stack/docker-compose.observability.local.yml \
+      up -d --build
+    echo ""
+    echo "Unified App + API:       http://localhost:8080"
+    echo "DCMS DevControl Center:  http://localhost:3002"
+    echo "Grafana (Backup Stack):  http://localhost:3001"
+    echo "Prometheus UI:           http://localhost:9090"
+    ;;
+
+  both-down)
+    docker compose \
+      -f docker-compose.yml \
+      -f docker-compose.local.yml \
+      -f backup-grafana-stack/docker-compose.observability.yml \
+      -f backup-grafana-stack/docker-compose.observability.local.yml \
+      down
     ;;
 
   logs)
@@ -87,8 +146,8 @@ case "${CMD}" in
     echo "7) DevControl UI health (http://localhost:3002/health):"
     curl -fsS http://localhost:3002/health && echo ""
     if [[ -n "${DEVCONTROL_ADMIN_KEY:-}" ]]; then
-      echo "8) DevControl API metrics-summary:"
-      curl -fsS -H "X-DevControl-Key: ${DEVCONTROL_ADMIN_KEY}" "${TARGET_URL}/api/devcontrol/metrics-summary" | head -c 300 && echo ""
+      echo "8) DevControl API console-logs & metrics:"
+      curl -fsS -H "X-DevControl-Key: ${DEVCONTROL_ADMIN_KEY}" "${TARGET_URL}/api/devcontrol/console-logs?limit=3" | head -c 260 && echo ""
     fi
     echo "[SMOKE DONE]"
     ;;
@@ -98,12 +157,15 @@ case "${CMD}" in
 Usage: ./local-test.sh <command> [url]
 
 Commands:
-  ui           Run our custom DevControl Web Center on http://localhost:3002 (no Docker needed)
-  stack-up     Start Frontend + Backend + Caddy (:8080) + Custom DevControl Web Center (:3002)
-  stack-down   Stop Docker containers
-  logs         Tail container logs
-  smoke [url]  Verify API health, CAPTCHA, feature flags, Web Vitals & DevControl UI (:3002)
-               (defaults to http://localhost:8080; pass http://localhost:5000 for bare-metal backend)
+  ui             Run Custom DevControl Web UI locally on :3002 (no Docker needed)
+  stack-up       Start App (:8080) + Custom DevControl Web UI (:3002)
+  stack-down     Stop stack-up containers
+  grafana-up     Start Previous Grafana (:3001) + Prometheus (:9090) + Loki + Tempo
+  grafana-down   Stop Grafana stack containers
+  both-up        Run BOTH Custom DevControl (:3002) AND Grafana (:3001) at the same time
+  both-down      Stop all containers from both stacks
+  logs           Tail container logs
+  smoke [url]    Verify API health, CAPTCHA, feature flags, Web Vitals & DevControl UI (:3002)
 USAGE
     ;;
 esac

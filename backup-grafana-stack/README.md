@@ -1,9 +1,30 @@
 # Backup: Grafana + Prometheus + Loki + Tempo + OpenTelemetry Collector Stack
 
-This folder preserves the original third-party Grafana/Prometheus/Loki/Tempo observability setup as a backup while `server/` (`cdms_devcontrol`) now runs our custom built-in **DCMS DevControl Web System** (`devcontrol-app/`).
+This folder preserves the original Grafana / Prometheus / Loki / Tempo observability stack so you can run it alone, switch back to it, or run it **side-by-side** with our custom **DCMS DevControl Web UI** (`:3002`).
 
-To run this backup Grafana stack locally at any time:
+## How to Run (from `server/`)
+
+### Run Previous Grafana Stack Only (`:3001` Grafana + `:9090` Prometheus)
 ```bash
-cd server/backup-grafana-stack
-docker compose -f docker-compose.observability.yml -f docker-compose.observability.local.yml up -d
+cd server
+./local-test.sh grafana-up
+# Stop:
+./local-test.sh grafana-down
+```
+
+### Run BOTH Custom DevControl (`:3002`) AND Grafana (`:3001`) at the Same Time
+```bash
+cd server
+./local-test.sh both-up
+# Stop all:
+./local-test.sh both-down
+```
+
+Or run Docker Compose directly from `server/`:
+```bash
+cd server
+docker compose \
+  -f backup-grafana-stack/docker-compose.observability.yml \
+  -f backup-grafana-stack/docker-compose.observability.local.yml \
+  up -d
 ```
