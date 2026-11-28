@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""
+DCMS DevControl Server (`cdms_devcontrol`) — Self-Hosted Observability, Access,
+Database & Feature Flag Control Plane.
+
+Runs on Python 3 standard library only (zero pip dependencies):
+- Serves our custom DevControl Web UI (`server/devcontrol-app/public/`)
+- Accepts OpenTelemetry OTLP/HTTP JSON traces on `POST /v1/traces`
+- Polls backend `/api/devcontrol/metrics-summary` & `/health/ready` into SQLite
+- Proxies Access Rules, Feature Flags, Database Stats, Logs, and Edge CDN/Security Audits
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+
+APP_DIR = Path(__file__).resolve().parent
+SERVER_ROOT = APP_DIR.parent
+PUBLIC_DIR = APP_DIR / "public"
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+load_dotenv(SERVER_ROOT / ".env")
+
+PORT = int(os.getenv("DEVCONTROL_UI_PORT", "3002"))
+BACKEND_API_URL = (
+    os.getenv("DEVCONTROL_BACKEND_INTERNAL_URL")
+    or os.getenv("DEVCONTROL_API_URL")
+    or "http://localhost:5000"
+).rstrip("/")
+PUBLIC_BACKEND_URL = (
+    os.getenv("PUBLIC_BACKEND_URL")
+    or os.getenv("DEVCONTROL_API_URL")
+    or BACKEND_API_URL
+).rstrip("/")
+PUBLIC_FRONTEND_URL = (
+    os.getenv("PUBLIC_FRONTEND_URL")
+    or os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")[0].strip()
+    or "http://localhost:8080"
+).rstrip("/")
+ADMIN_KEY = os.getenv("DEVCONTROL_ADMIN_KEY", "admin123").strip() or "admin123"
+DB_PATH = Path(
+    os.getenv("DEVCONTROL_DB_PATH") or str(SERVER_ROOT / ".local-data" / "devcontrol.db")
+)
+SESSION_SECRET = hashlib.sha256(f"dcms-ui:{ADMIN_KEY}".encode("utf-8")).digest()
+
+DB_LOCK = threading.Lock()
+
+
+def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with DB_LOCK, sqlite3.connect(DB_PATH) as conn:
+        conn.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trace_id TEXT NOT NULL,
+                span_id TEXT NOT NULL,
+                parent_span_id TEXT,
+                name TEXT,
+                http_method TEXT,
+                http_route TEXT,
+                http_status INTEGER,
+                client_ip TEXT,
+                duration_ms REAL,
+                is_error INTEGER DEFAULT 0,
+                attributes_json TEXT,
+                start_time_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_traces_start ON traces(start_time_utc DESC);
+            CREATE INDEX IF NOT EXISTS idx_traces_tid ON traces(trace_id);
+
+            CREATE TABLE IF NOT EXISTS metrics_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT NOT NULL,
+                total_requests INTEGER,
+                error_4xx INTEGER,
+                error_5xx INTEGER,
+                avg_latency_ms REAL,
+                rate_limited_total INTEGER,
+                working_set_mb REAL,
+                active_requests INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics_history(ts_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS uptime_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT NOT NULL,
+                target TEXT NOT NULL,
+                status_code INTEGER,
+                latency_ms REAL,
+                ok INTEGER NOT NULL,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_uptime_ts ON uptime_checks(ts_utc DESC);
+            """
+        )
+
+
+def db_query(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    with DB_LOCK, sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def db_execute(sql: str, params: tuple[Any, ...] = ()) -> None:
+    with DB_LOCK, sqlite3.connect(DB_PATH) as conn:
+        conn.execute(sql, params)
+        conn.commit()
+
+
+def sign_token(ts: int) -> str:
+    msg = str(ts).encode("utf-8")
+    sig = hmac.new(SESSION_SECRET, msg, hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+
+def verify_token(token: str | None) -> bool:
+    if not token or "." not in token:
+        return False
+    ts_str, sig = token.split(".", 1)
+    if not ts_str.isdigit():
+        return False
+    expected = hmac.new(SESSION_SECRET, ts_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    age = int(time.time()) - int(ts_str)
+    return 0 <= age <= 86400 * 7
+
+
+def backend_call(method: str, path: str, payload: Any = None, timeout: int = 12) -> tuple[int, Any]:
+    url = f"{BACKEND_API_URL}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "X-DevControl-Key": ADMIN_KEY,
+        "Accept": "application/json",
+        "User-Agent": "dcms-devcontrol-ui/1.0",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {"error": f"HTTP {exc.code}"}
+        except Exception:
+            parsed = {"error": raw or f"HTTP {exc.code}"}
+        return exc.code, parsed
+    except Exception as exc:
+        return 502, {"error": f"Backend unreachable at {BACKEND_API_URL}: {exc}"}
+
+
+def probe_http(url: str, timeout: int = 8) -> dict[str, Any]:
+    started = time.perf_counter()
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "dcms-probe/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            latency = round((time.perf_counter() - started) * 1000.0, 2)
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            body = resp.read(2048).decode("utf-8", errors="replace")
+            return {
+                "url": url,
+                "ok": resp.status < 400,
+                "status_code": resp.status,
+                "latency_ms": latency,
+                "headers": hdrs,
+                "preview": body,
+            }
+    except urllib.error.HTTPError as exc:
+        latency = round((time.perf_counter() - started) * 1000.0, 2)
+        return {
+            "url": url,
+            "ok": False,
+            "status_code": exc.code,
+            "latency_ms": latency,
+            "headers": {k.lower(): v for k, v in exc.headers.items()},
+            "preview": exc.read(512).decode("utf-8", errors="replace"),
+        }
+    except Exception as exc:
+        latency = round((time.perf_counter() - started) * 1000.0, 2)
+        return {
+            "url": url,
+            "ok": False,
+            "status_code": 0,
+            "latency_ms": latency,
+            "headers": {},
+            "preview": str(exc),
+        }
+
+
+def ingest_otlp_traces(payload: dict[str, Any]) -> int:
+    rows: list[tuple[Any, ...]] = []
+    for res_span in payload.get("resourceSpans") or []:
+        for scope_span in res_span.get("scopeSpans") or []:
+            for sp in scope_span.get("spans") or []:
+                attrs: dict[str, str] = {}
+                for item in sp.get("attributes") or []:
+                    key = item.get("key")
+                    val_obj = item.get("value") or {}
+                    val = (
+                        val_obj.get("stringValue")
+                        or val_obj.get("intValue")
+                        or val_obj.get("boolValue")
+                        or ""
+                    )
+                    if key:
+                        attrs[str(key)] = str(val)
+
+                try:
+                    start_ns = int(sp.get("startTimeUnixNano") or 0)
+                    end_ns = int(sp.get("endTimeUnixNano") or start_ns)
+                except ValueError:
+                    start_ns = 0
+                    end_ns = 0
+
+                dur_ms = round(max(0, end_ns - start_ns) / 1_000_000.0, 2)
+                start_iso = (
+                    dt.datetime.fromtimestamp(start_ns / 1e9, tz=dt.timezone.utc).isoformat()
+                    if start_ns
+                    else dt.datetime.now(dt.timezone.utc).isoformat()
+                )
+                status_int = 0
+                try:
+                    status_int = int(attrs.get("http.status_code", 0))
+                except ValueError:
+                    status_int = 0
+                is_err = 1 if (status_int >= 500 or (sp.get("status") or {}).get("code") == 2) else 0
+
+                rows.append(
+                    (
+                        sp.get("traceId", ""),
+                        sp.get("spanId", ""),
+                        sp.get("parentSpanId", ""),
+                        sp.get("name", ""),
+                        attrs.get("http.method", ""),
+                        attrs.get("http.route", ""),
+                        status_int,
+                        attrs.get("client.address", ""),
+                        dur_ms,
+                        is_err,
+                        json.dumps(attrs),
+                        start_iso,
+                    )
+                )
+
+    if not rows:
+        return 0
+
+    with DB_LOCK, sqlite3.connect(DB_PATH) as conn:
+        conn.executemany(
+            """
+            INSERT INTO traces (
+                trace_id, span_id, parent_span_id, name, http_method, http_route,
+                http_status, client_ip, duration_ms, is_error, attributes_json, start_time_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        # Retain newest 5,000 spans
+        conn.execute(
+            "DELETE FROM traces WHERE id NOT IN (SELECT id FROM traces ORDER BY id DESC LIMIT 5000)"
+        )
+        conn.commit()
+    return len(rows)
+
+
+def background_collector_loop(stop_event: threading.Event) -> None:
+    tick = 0
+    while not stop_event.is_set():
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        try:
+            code, summary = backend_call("GET", "/api/devcontrol/metrics-summary", timeout=6)
+            if code == 200 and isinstance(summary, dict):
+                db_execute(
+                    """
+                    INSERT INTO metrics_history (
+                        ts_utc, total_requests, error_4xx, error_5xx, avg_latency_ms,
+                        rate_limited_total, working_set_mb, active_requests
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        now_iso,
+                        int(summary.get("total_requests", 0)),
+                        int(summary.get("error_4xx", 0)),
+                        int(summary.get("error_5xx", 0)),
+                        float(summary.get("avg_latency_ms", 0.0)),
+                        int(summary.get("rate_limited_total", 0)),
+                        float(summary.get("working_set_mb", 0.0)),
+                        int(summary.get("active_requests", 0)),
+                    ),
+                )
+                db_execute(
+                    "DELETE FROM metrics_history WHERE id NOT IN (SELECT id FROM metrics_history ORDER BY id DESC LIMIT 1440)"
+                )
+        except Exception:
+            pass
+
+        if tick % 2 == 0:
+            probe_be = probe_http(f"{BACKEND_API_URL}/health/ready", timeout=6)
+            detail = "ok" if probe_be["ok"] else (probe_be.get("preview") or f"HTTP {probe_be['status_code']}")[:180]
+            db_execute(
+                "INSERT INTO uptime_checks (ts_utc, target, status_code, latency_ms, ok, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (now_iso, "backend", probe_be["status_code"], probe_be["latency_ms"], 1 if probe_be["ok"] else 0, detail),
+            )
+            db_execute(
+                "DELETE FROM uptime_checks WHERE id NOT IN (SELECT id FROM uptime_checks ORDER BY id DESC LIMIT 500)"
+            )
+
+        tick += 1
+        stop_event.wait(15)
+
+
+class DevControlHandler(BaseHTTPRequestHandler):
+    server_version = "DCMS-DevControl/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, status: int, data: Any, extra_headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> Any:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _is_authenticated(self) -> bool:
+        raw_cookie = self.headers.get("Cookie", "")
+        jar = cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return False
+        morsel = jar.get("dcms_devcontrol_session")
+        return verify_token(morsel.value if morsel else None)
+
+    def _require_auth(self) -> bool:
+        if self._is_authenticated():
+            return True
+        self._send_json(401, {"error": "Authentication required"})
+        return False
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/health":
+            self._send_json(200, {"status": "ok", "service": "dcms-devcontrol"})
+            return
+
+        if path == "/api/ui/session":
+            self._send_json(200, {"authenticated": self._is_authenticated()})
+            return
+
+        if path.startswith("/api/ui/"):
+            if not self._require_auth():
+                return
+            self._handle_ui_get(path, qs)
+            return
+
+        # Serve static UI files
+        rel = path.lstrip("/") or "index.html"
+        file_path = (PUBLIC_DIR / rel).resolve()
+        if not str(file_path).startswith(str(PUBLIC_DIR.resolve())) or not file_path.is_file():
+            file_path = PUBLIC_DIR / "index.html"
+        content = file_path.read_bytes()
+        ctype = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", f"{ctype}; charset=utf-8" if ctype.startswith("text/") or ctype.endswith("javascript") else ctype)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        # OpenTelemetry OTLP trace ingest (open on local/internal Docker network)
+        if path == "/v1/traces":
+            try:
+                body = self._read_json_body()
+                count = ingest_otlp_traces(body if isinstance(body, dict) else {})
+                self._send_json(200, {"accepted_spans": count})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if path == "/api/ui/login":
+            try:
+                body = self._read_json_body()
+                key = str(body.get("admin_key") or "").strip()
+                if not hmac.compare_digest(key, ADMIN_KEY):
+                    self._send_json(401, {"error": "Invalid DEVCONTROL_ADMIN_KEY"})
+                    return
+                token = sign_token(int(time.time()))
+                cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+                self._send_json(200, {"authenticated": True}, {"Set-Cookie": cookie_val})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
+        if path == "/api/ui/logout":
+            self._send_json(
+                200,
+                {"authenticated": False},
+                {"Set-Cookie": "dcms_devcontrol_session=; Path=/; HttpOnly; Max-Age=0"},
+            )
+            return
+
+        if not self._require_auth():
+            return
+
+        if path.startswith("/api/ui/flags/"):
+            flag_key = urllib.parse.unquote(path[len("/api/ui/flags/") :])
+            body = self._read_json_body()
+            code, resp = backend_call(
+                "PUT",
+                f"/api/devcontrol/feature-flags/{urllib.parse.quote(flag_key)}",
+                {
+                    "Enabled": bool(body.get("enabled", True)),
+                    "Description": body.get("description"),
+                    "UpdatedBy": "devcontrol-ui",
+                },
+            )
+            self._send_json(code, resp)
+            return
+
+        if path == "/api/ui/access":
+            body = self._read_json_body()
+            code, resp = backend_call(
+                "POST",
+                "/api/devcontrol/access-rules",
+                {
+                    "RuleType": body.get("rule_type"),
+                    "TargetValue": body.get("target_value"),
+                    "Reason": body.get("reason") or "Blocked from DevControl UI",
+                    "CreatedBy": "devcontrol-ui",
+                },
+            )
+            self._send_json(code, resp)
+            return
+
+        if path == "/api/ui/cache-refresh":
+            code, resp = backend_call("POST", "/api/devcontrol/cache/refresh")
+            self._send_json(code, resp)
+            return
+
+        if path.startswith("/api/ui/deploy/"):
+            target = path[len("/api/ui/deploy/") :]
+            hook_env = "RENDER_DEPLOY_HOOK_URL" if target == "render" else "VERCEL_DEPLOY_HOOK_URL"
+            hook_url = os.getenv(hook_env, "").strip()
+            if not hook_url:
+                self._send_json(400, {"error": f"{hook_env} is not set in server/.env"})
+                return
+            try:
+                req = urllib.request.Request(hook_url, method="POST")
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self._send_json(200, {"triggered": target, "status": resp.status})
+            except Exception as exc:
+                self._send_json(502, {"error": str(exc)})
+            return
+
+        self._send_json(404, {"error": "Unknown route"})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self._require_auth():
+            return
+        if path.startswith("/api/ui/access/"):
+            rule_id = urllib.parse.quote(path[len("/api/ui/access/") :])
+            code, resp = backend_call("DELETE", f"/api/devcontrol/access-rules/{rule_id}")
+            self._send_json(code, resp)
+            return
+        self._send_json(404, {"error": "Unknown route"})
+
+    def _handle_ui_get(self, path: str, qs: dict[str, list[str]]) -> None:
+        if path == "/api/ui/overview":
+            m_code, metrics = backend_call("GET", "/api/devcontrol/metrics-summary")
+            s_code, status = backend_call("GET", "/api/devcontrol/status")
+            r_code, ready = backend_call("GET", "/health/ready")
+            history = db_query(
+                "SELECT ts_utc, total_requests, error_4xx, error_5xx, avg_latency_ms, rate_limited_total, working_set_mb, active_requests "
+                "FROM metrics_history ORDER BY id DESC LIMIT 40"
+            )
+            history.reverse()
+            uptimes = db_query(
+                "SELECT ts_utc, target, status_code, latency_ms, ok, detail FROM uptime_checks ORDER BY id DESC LIMIT 30"
+            )
+            ok_count = sum(1 for u in uptimes if u["ok"])
+            uptime_pct = round((ok_count / len(uptimes)) * 100.0, 2) if uptimes else 100.0
+            trace_count_rows = db_query("SELECT COUNT(*) AS cnt FROM traces")
+            self._send_json(
+                200,
+                {
+                    "backend_connected": m_code == 200,
+                    "backend_error": None if m_code == 200 else metrics.get("error"),
+                    "metrics": metrics if m_code == 200 else {},
+                    "status": status if s_code == 200 else {},
+                    "ready": ready if r_code in (200, 503) else {},
+                    "history": history,
+                    "uptime_pct": uptime_pct,
+                    "uptime_checks": uptimes[:12],
+                    "stored_traces_count": trace_count_rows[0]["cnt"] if trace_count_rows else 0,
+                    "config": {
+                        "backend_api": PUBLIC_BACKEND_URL,
+                        "frontend_url": PUBLIC_FRONTEND_URL,
+                        "has_render_hook": bool(os.getenv("RENDER_DEPLOY_HOOK_URL", "").strip()),
+                        "has_vercel_hook": bool(os.getenv("VERCEL_DEPLOY_HOOK_URL", "").strip()),
+                    },
+                },
+            )
+            return
+
+        if path == "/api/ui/logs":
+            limit = qs.get("limit", ["150"])[0]
+            status = qs.get("status", [""])[0]
+            search = qs.get("search", [""])[0]
+            query = urllib.parse.urlencode({"limit": limit, "status": status, "search": search})
+            code, resp = backend_call("GET", f"/api/devcontrol/logs?{query}")
+            self._send_json(code, resp)
+            return
+
+        if path == "/api/ui/traces":
+            tid = qs.get("trace_id", [""])[0].strip()
+            if tid:
+                rows = db_query(
+                    "SELECT * FROM traces WHERE trace_id = ? ORDER BY start_time_utc ASC", (tid,)
+                )
+            else:
+                rows = db_query(
+                    "SELECT * FROM traces ORDER BY id DESC LIMIT 120"
+                )
+            self._send_json(200, {"traces": rows})
+            return
+
+        if path == "/api/ui/flags":
+            code, resp = backend_call("GET", "/api/devcontrol/feature-flags")
+            flags = resp.get("flags", []) if code == 200 else []
+            needs_sql = len(flags) > 0 and all(f.get("UpdatedBy") in ("default", "fallback") for f in flags)
+            sql_file = SERVER_ROOT / "sql" / "control_plane.sql"
+            self._send_json(
+                code,
+                {
+                    **resp,
+                    "needs_sql_setup": needs_sql,
+                    "control_plane_sql": sql_file.read_text(encoding="utf-8") if (needs_sql and sql_file.exists()) else None,
+                },
+            )
+            return
+
+        if path == "/api/ui/access":
+            code, resp = backend_call("GET", "/api/devcontrol/access-rules")
+            self._send_json(code, resp)
+            return
+
+        if path == "/api/ui/database":
+            code, resp = backend_call("GET", "/api/devcontrol/database/stats")
+            sql_file = SERVER_ROOT / "sql" / "control_plane.sql"
+            tables = resp.get("tables", {}) if isinstance(resp, dict) else {}
+            missing_cp = tables.get("system_feature_flags") is None or tables.get("system_access_controls") is None
+            self._send_json(
+                code,
+                {
+                    **resp,
+                    "control_plane_tables_ready": not missing_cp,
+                    "control_plane_sql": sql_file.read_text(encoding="utf-8") if sql_file.exists() else "",
+                },
+            )
+            return
+
+        if path == "/api/ui/edge-audit":
+            be_probe = probe_http(f"{BACKEND_API_URL}/health/ready")
+            fe_target = os.getenv("DEVCONTROL_FRONTEND_INTERNAL_URL") or PUBLIC_FRONTEND_URL
+            fe_probe = probe_http(fe_target)
+            required_headers = [
+                "x-content-type-options",
+                "x-frame-options",
+                "referrer-policy",
+                "permissions-policy",
+            ]
+            def summarize(p: dict[str, Any]) -> dict[str, Any]:
+                hdrs = p.get("headers") or {}
+                return {
+                    "url": p["url"],
+                    "ok": p["ok"],
+                    "status_code": p["status_code"],
+                    "latency_ms": p["latency_ms"],
+                    "security_headers": {h: hdrs.get(h) for h in required_headers},
+                    "cache_control": hdrs.get("cache-control"),
+                    "cdn_server": hdrs.get("server") or hdrs.get("cf-ray") or hdrs.get("x-vercel-id") or "origin",
+                }
+            self._send_json(
+                200,
+                {
+                    "backend": summarize(be_probe),
+                    "frontend": summarize(fe_probe),
+                },
+            )
+            return
+
+        self._send_json(404, {"error": "Unknown route"})
+
+
+def main() -> None:
+    init_db()
+    stop_event = threading.Event()
+    worker = threading.Thread(target=background_collector_loop, args=(stop_event,), daemon=True)
+    worker.start()
+
+    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), DevControlHandler)
+    print(f"[DCMS DevControl] Web UI & OTLP collector listening on http://0.0.0.0:{PORT}")
+    print(f"[DCMS DevControl] Backend target: {BACKEND_API_URL} | SQLite DB: {DB_PATH}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

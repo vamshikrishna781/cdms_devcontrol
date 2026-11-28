@@ -1,8 +1,9 @@
-# Unified Single-Server Stack (use when merging Vercel + Render onto one VPS/server)
-# Start app only:
+# Unified Single-Server Stack (App + Edge Reverse Proxy + Custom DCMS DevControl System)
+# Run with local dev overrides:
+#   ./local-test.sh stack-up
+# Production single-server launch:
 #   docker compose up -d --build
-# Start app + full observability (Grafana, Prometheus, Loki, Tempo, OTel Collector):
-#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d --build
+# Note: The original Grafana/Prometheus/Loki/Tempo stack is preserved in ./backup-grafana-stack/
 
 services:
   backend:
@@ -21,10 +22,10 @@ services:
       SUPABASE_LMS_BUCKET: ${SUPABASE_LMS_BUCKET:-co-resources}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-cadet-management-api}
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://devcontrol:3002}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
-      DEVCONTROL_ADMIN_KEY: ${DEVCONTROL_ADMIN_KEY:-}
+      DEVCONTROL_ADMIN_KEY: ${DEVCONTROL_ADMIN_KEY:-admin123}
       RATE_LIMIT_GLOBAL_PER_MIN: ${RATE_LIMIT_GLOBAL_PER_MIN:-180}
       RATE_LIMIT_AUTH_PER_MIN: ${RATE_LIMIT_AUTH_PER_MIN:-20}
     expose:
@@ -69,6 +70,31 @@ services:
     networks:
       - dcms-net
 
+  devcontrol:
+    build:
+      context: .
+      dockerfile: docker/devcontrol-ui.Dockerfile
+    container_name: dcms-devcontrol
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      DEVCONTROL_UI_PORT: "3002"
+      DEVCONTROL_DB_PATH: "/data/devcontrol.db"
+      DEVCONTROL_BACKEND_INTERNAL_URL: "http://backend:5000"
+      DEVCONTROL_FRONTEND_INTERNAL_URL: "http://frontend:80"
+      PUBLIC_BACKEND_URL: ${DEVCONTROL_API_URL:-http://localhost:8080}
+      PUBLIC_FRONTEND_URL: ${PUBLIC_FRONTEND_URL:-http://localhost:8080}
+      DEVCONTROL_ADMIN_KEY: ${DEVCONTROL_ADMIN_KEY:-admin123}
+      RENDER_DEPLOY_HOOK_URL: ${RENDER_DEPLOY_HOOK_URL:-}
+      VERCEL_DEPLOY_HOOK_URL: ${VERCEL_DEPLOY_HOOK_URL:-}
+    ports:
+      - "127.0.0.1:3002:3002"
+    volumes:
+      - devcontrol-data:/data
+    networks:
+      - dcms-net
+
 networks:
   dcms-net:
     driver: bridge
@@ -76,3 +102,4 @@ networks:
 volumes:
   caddy-data:
   caddy-config:
+  devcontrol-data:

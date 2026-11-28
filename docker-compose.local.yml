@@ -1,5 +1,5 @@
-# Local testing override for the full merged stack on http://localhost:8080.
-# Stores Caddy & Observability data in `./.local-data/` (on `/home`, avoiding `/` disk pressure).
+# Local testing override for App (:8080) + Custom DCMS DevControl UI (:3002).
+# Stores Caddy & SQLite data in `./.local-data/` (on `/home`, avoiding `/` disk pressure).
 services:
   caddy:
     ports:
@@ -9,23 +9,6 @@ services:
       - ./.local-data/caddy-data:/data
       - ./.local-data/caddy-config:/config
 
-  prometheus:
+  devcontrol:
     volumes:
-      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./.local-data/prometheus:/prometheus
-
-  loki:
-    volumes:
-      - ./observability/loki-config.yaml:/etc/loki/local-config.yaml:ro
-      - ./.local-data/loki:/loki
-
-  tempo:
-    volumes:
-      - ./observability/tempo.yaml:/etc/tempo.yaml:ro
-      - ./.local-data/tempo:/var/tempo
-
-  grafana:
-    volumes:
-      - ./.local-data/grafana:/var/lib/grafana
-      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./.local-data/devcontrol:/data

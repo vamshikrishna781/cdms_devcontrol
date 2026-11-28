@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DCMS DevControl — Platform, Observability & Access Center</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="login-view" class="login-screen hidden">
+    <div class="login-card">
+      <div class="brand-badge">DCMS DEVCONTROL</div>
+      <h1>Control & Observability Center</h1>
+      <p class="muted">Enter your <code>DEVCONTROL_ADMIN_KEY</code> (from <code>server/.env</code>) to manage logs, traces, speed insights, feature flags, firewall rules, and database state.</p>
+      <form id="login-form">
+        <label for="admin-key-input">Admin Access Key</label>
+        <input id="admin-key-input" type="password" placeholder="e.g. admin123" autocomplete="current-password" required />
+        <div id="login-error" class="error-banner hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Unlock Control Center</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-badge">DCMS DEVCONTROL</div>
+        <div class="brand-sub">Unified Ops & Control</div>
+      </div>
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-tab="overview">Overview & Health</button>
+        <button class="nav-item" data-tab="analytics">Speed Insights & Analytics</button>
+        <button class="nav-item" data-tab="logs">Logs Explorer</button>
+        <button class="nav-item" data-tab="traces">Distributed Traces</button>
+        <button class="nav-item" data-tab="flags">Feature Flags</button>
+        <button class="nav-item" data-tab="firewall">Firewall & Access</button>
+        <button class="nav-item" data-tab="database">Database Control</button>
+        <button class="nav-item" data-tab="edge">CDN, Edge & CI/CD</button>
+      </nav>
+      <div class="sidebar-footer">
+        <button id="logout-btn" class="btn btn-ghost btn-full">Lock / Logout</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 id="page-title">Overview & Health</h2>
+          <div class="status-pills" id="status-pills">
+            <span class="pill pill-muted">Connecting...</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <label class="toggle-inline">
+            <input type="checkbox" id="auto-refresh-toggle" checked />
+            <span>Auto-refresh (5s)</span>
+          </label>
+          <button id="refresh-now-btn" class="btn btn-secondary">Refresh</button>
+        </div>
+      </header>
+
+      <div id="global-alert" class="alert-bar hidden"></div>
+
+      <!-- TAB: OVERVIEW -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="kpi-grid" id="overview-kpis"></div>
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>API Traffic & Latency History</h3>
+              <span class="muted small" id="chart-caption">Last 40 samples (15s interval)</span>
+            </div>
+            <div id="history-chart" class="chart-box"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Uptime Heartbeat Checks</h3>
+              <span class="muted small" id="uptime-summary">--</span>
+            </div>
+            <div id="uptime-list" class="list-stack"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Top API Endpoints</h3>
+            <span class="muted small">Requests, average latency, and errors</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Route</th><th>Requests</th><th>Errors</th><th>Avg Latency</th></tr>
+              </thead>
+              <tbody id="routes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SPEED INSIGHTS & ANALYTICS -->
+      <section id="tab-analytics" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Frontend Core Web Vitals (Speed Insights)</h3>
+            <span class="muted small">Collected from real browser sessions via <code>/api/telemetry/vitals</code></span>
+          </div>
+          <div id="vitals-grid" class="kpi-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Endpoint Performance & Error Breakdown</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Route</th><th>Total Calls</th><th>Error Count</th><th>Error Rate</th><th>Avg Latency (ms)</th></tr>
+              </thead>
+              <tbody id="analytics-routes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: LOGS EXPLORER -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <input id="logs-search" type="search" placeholder="Filter by route, IP, trace ID, or method..." />
+            <select id="logs-status-filter">
+              <option value="">All Status Codes</option>
+              <option value="4xx+">4xx & 5xx Errors</option>
+              <option value="5xx">5xx Server Errors Only</option>
+            </select>
+            <button id="logs-apply-btn" class="btn btn-primary">Filter</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Time (UTC)</th><th>Status</th><th>Method & Path</th><th>Duration</th><th>Client IP</th><th>Trace ID</th></tr>
+              </thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: DISTRIBUTED TRACES -->
+      <section id="tab-traces" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <input id="traces-filter" type="text" placeholder="Filter by Trace ID (optional)..." />
+            <button id="traces-apply-btn" class="btn btn-primary">Search Traces</button>
+            <button id="traces-clear-btn" class="btn btn-ghost">Show Latest</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Start (UTC)</th><th>Operation</th><th>Status</th><th>Duration</th><th>Client IP</th><th>Trace ID</th></tr>
+              </thead>
+              <tbody id="traces-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: FEATURE FLAGS -->
+      <section id="tab-flags" class="tab-panel">
+        <div id="flags-sql-banner" class="sql-banner hidden"></div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Create or Update Feature Flag</h3>
+          </div>
+          <form id="create-flag-form" class="inline-form">
+            <input id="new-flag-key" type="text" placeholder="flag_key (e.g. camps_enabled)" required />
+            <input id="new-flag-desc" type="text" placeholder="Short description" />
+            <label class="toggle-inline"><input id="new-flag-enabled" type="checkbox" checked /> Enabled</label>
+            <button type="submit" class="btn btn-primary">Save Flag</button>
+          </form>
+        </div>
+        <div id="flags-grid" class="flag-grid"></div>
+      </section>
+
+      <!-- TAB: FIREWALL & ACCESS CONTROL -->
+      <section id="tab-firewall" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Add Access / Firewall Rule</h3>
+            <span class="muted small">Enforced by .NET API middleware in ~15s (or click Refresh Cache)</span>
+          </div>
+          <form id="create-rule-form" class="inline-form">
+            <select id="rule-type">
+              <option value="ip_block">Block IP Address (ip_block)</option>
+              <option value="ip_allow">Allow IP Address (ip_allow)</option>
+              <option value="user_block">Block User UUID (user_block)</option>
+              <option value="role_block">Block Role ID (role_block)</option>
+            </select>
+            <input id="rule-target" type="text" placeholder="e.g. 203.0.113.10 or user UUID" required />
+            <input id="rule-reason" type="text" placeholder="Reason (optional)" />
+            <button type="submit" class="btn btn-danger">Add Rule</button>
+          </form>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Active Access Rules</h3>
+            <button id="refresh-cache-btn" class="btn btn-secondary">Flush Backend Cache Now</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Rule Type</th><th>Target Value</th><th>Reason</th><th>Created</th><th>Action</th></tr>
+              </thead>
+              <tbody id="rules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: DATABASE CONTROL -->
+      <section id="tab-database" class="tab-panel">
+        <div id="db-sql-banner" class="sql-banner hidden"></div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Database Controls & Safety Switches</h3>
+            <div class="btn-group">
+              <button id="db-ro-on" class="btn btn-secondary">Enable Read-Only Mode</button>
+              <button id="db-ro-off" class="btn btn-ghost">Disable Read-Only Mode</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Table Name</th><th>Row Count</th><th>Status</th></tr>
+              </thead>
+              <tbody id="db-tables-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: CDN, EDGE & CI/CD -->
+      <section id="tab-edge" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Live CDN & Security Header Audit</h3>
+              <button id="run-edge-audit-btn" class="btn btn-primary">Run Live Audit</button>
+            </div>
+            <div id="edge-audit-results" class="stack-gap muted">Click "Run Live Audit" to inspect Frontend & Backend security headers, caching, and CDN layer.</div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Deploy Hooks & CI/CD</h3>
+            </div>
+            <div class="stack-gap">
+              <p class="muted small">Configured via <code>RENDER_DEPLOY_HOOK_URL</code> and <code>VERCEL_DEPLOY_HOOK_URL</code> in <code>server/.env</code> (used on free tier) or automated via GitHub Actions workflows.</p>
+              <div class="btn-group">
+                <button id="deploy-render-btn" class="btn btn-secondary">Trigger Render Deploy</button>
+                <button id="deploy-vercel-btn" class="btn btn-secondary">Trigger Vercel Deploy</button>
+              </div>
+              <div id="deploy-result" class="muted small"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
