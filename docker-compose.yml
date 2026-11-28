@@ -7,8 +7,8 @@
 services:
   backend:
     build:
-      context: ${APP_REPO_PATH:-..}
-      dockerfile: ${APP_BACKEND_DOCKERFILE:-backend-dotnet/Dockerfile}
+      context: ${APP_REPO_PATH:-..}/backend-dotnet
+      dockerfile: Dockerfile
     container_name: dcms-backend
     restart: unless-stopped
     environment:
