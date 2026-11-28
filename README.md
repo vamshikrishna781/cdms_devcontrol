@@ -50,15 +50,18 @@ Run `dotnet run` (`http://localhost:5000`) and `npm run dev` (`http://localhost:
 ```
 Open Grafana at `http://localhost:3001` (`admin` / `change-me-grafana-password`) -> **DCMS — Full Stack Observability & Web Vitals**, or Prometheus at `http://localhost:9090`. Stop anytime with `./local-test.sh obs-down`.
 
-### Mode B — Full Merged Stack Local Test (Caddy + Nginx + .NET 8 + Grafana Stack)
-Tests the exact production reverse proxy, SPA routing, asset caching headers, rate limits, and observability stack on `http://localhost:8080` (non-root port, no TLS certs needed):
+### Mode B — App-Only or Full Merged Stack Local Test (`http://localhost:8080`)
+Tests the exact production reverse proxy, SPA routing, asset caching headers, rate limits, and (optionally) full observability on `http://localhost:8080` (non-root port, no TLS certs needed):
 
 ```bash
 cd server
+# App + Caddy only (fastest, avoids pulling Grafana/Tempo/Loki):
+./local-test.sh app-up
+./local-test.sh smoke http://localhost:8080
+
+# Or full App + Observability (pulls images sequentially to avoid Docker Hub timeouts):
 ./local-test.sh stack-up
 ./local-test.sh smoke http://localhost:8080
-# Stop when done:
-./local-test.sh stack-down
 ```
 
 ---
