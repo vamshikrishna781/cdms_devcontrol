@@ -69,9 +69,11 @@ async function loadActiveTab() {
     else if (currentTab === "events") await loadEvents();
     else if (currentTab === "traces") await loadTraces();
     else if (currentTab === "flags") await loadFlags();
+    else if (currentTab === "users") await loadUsers();
     else if (currentTab === "firewall") await loadFirewall();
     else if (currentTab === "database") await loadDatabase();
     else if (currentTab === "security") await loadSecurityInfo();
+    else if (currentTab === "grafana") await loadGrafanaStatus();
   } catch (err) {
     if (err.message !== "Unauthorized") {
       showAlert(`Error loading ${currentTab}: ${err.message}`);
@@ -511,9 +513,176 @@ async function loadSecurityInfo() {
     <div class="uptime-row"><span>Admin Username</span><code>${esc(data.username)}</code></div>
     <div class="uptime-row"><span>Secret Key Prefix</span><code>${esc(data.secret_key_prefix)}</code></div>
     <div class="uptime-row"><span>Key Version</span><code>v${esc(data.key_version)}</code></div>
+    <div class="uptime-row"><span>Unused Offline Recovery Codes</span><code>${esc(data.recovery_codes_remaining ?? 0)}</code></div>
     <div class="uptime-row"><span>Brute-Force Protection</span><span>${esc(data.lockout_policy)}</span></div>
     <div class="uptime-row"><span>Required Factors</span><span>${esc((data.auth_factors || []).join(" + "))}</span></div>
   `;
+}
+
+let userLookupsCache = null;
+
+async function ensureUserLookups() {
+  if (userLookupsCache) return userLookupsCache;
+  const { ok, data } = await api("/api/ui/users/lookups");
+  if (ok) userLookupsCache = data;
+  return userLookupsCache || { units: [], institutions: [], ranks: [] };
+}
+
+function populateUserLookups(lookups) {
+  el("um-unit").innerHTML =
+    `<option value="">-- Select Unit --</option>` +
+    (lookups.units || []).map((u) => `<option value="${esc(u.id)}">${esc(u.name || u.long_name)}</option>`).join("");
+  el("um-institution").innerHTML =
+    `<option value="">-- Select Institution --</option>` +
+    (lookups.institutions || []).map((i) => `<option value="${esc(i.id)}">${esc(i.institution_name)}</option>`).join("");
+  el("um-rank").innerHTML =
+    `<option value="">-- Select Rank --</option>` +
+    (lookups.ranks || []).map((r) => `<option value="${esc(r.id)}">${esc(r.rank_name)} (${esc(r.full_name)})</option>`).join("");
+}
+
+async function loadUsers() {
+  const q = new URLSearchParams({ limit: "150" });
+  const roleVal = el("users-role-filter").value;
+  const searchVal = el("users-search").value.trim();
+  if (roleVal !== "") q.set("role", roleVal);
+  if (searchVal) q.set("search", searchVal);
+
+  const { ok, data } = await api(`/api/ui/users?${q.toString()}`);
+  if (!ok) {
+    showAlert(data.error || "Failed to load CDMS users");
+    return;
+  }
+  showAlert("");
+  const users = data.users || [];
+  el("users-tbody").innerHTML =
+    users
+      .map((u) => {
+        const blocked = u.is_blocked;
+        const badge = blocked
+          ? `<span class="pill pill-danger">Suspended</span>`
+          : u.access_enabled === false
+            ? `<span class="pill pill-warn">Unapproved / Off</span>`
+            : `<span class="pill pill-ok">Active</span>`;
+        return `
+        <tr>
+          <td><strong>${esc(u.name || "-")}</strong></td>
+          <td><span class="pill pill-muted">${esc(u.role_label)}</span></td>
+          <td><code>${esc(u.identifier || "-")}</code></td>
+          <td><div class="small">${esc(u.email)}</div><div class="muted small">${esc(u.phone_number)}</div></td>
+          <td>${badge}</td>
+          <td class="btn-group">
+            <button class="btn btn-secondary" data-edit-user="${esc(u.id)}">Details / Edit</button>
+            <button class="btn btn-ghost" data-toggle-ban="${esc(u.id)}" data-currently-blocked="${blocked ? "1" : "0"}">${blocked ? "Restore" : "Suspend"}</button>
+            <button class="btn btn-danger" data-del-user="${esc(u.id)}" data-user-name="${esc(u.name || u.identifier)}">Delete</button>
+          </td>
+        </tr>`;
+      })
+      .join("") || `<tr><td colspan="6" class="muted">No matching CDMS users found.</td></tr>`;
+
+  document.querySelectorAll("[data-edit-user]").forEach((b) =>
+    b.addEventListener("click", () => openEditUserModal(b.dataset.editUser))
+  );
+  document.querySelectorAll("[data-toggle-ban]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const uid = b.dataset.toggleBan;
+      const shouldSuspend = b.dataset.currentlyBlocked !== "1";
+      await api(`/api/ui/users/${encodeURIComponent(uid)}`, {
+        method: "PUT",
+        body: JSON.stringify({ SuspendAccess: shouldSuspend }),
+      });
+      loadUsers();
+    })
+  );
+  document.querySelectorAll("[data-del-user]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm(`Permanently delete user '${b.dataset.userName}' from Auth and all CDMS tables?`)) return;
+      await api(`/api/ui/users/${encodeURIComponent(b.dataset.delUser)}`, { method: "DELETE" });
+      loadUsers();
+    })
+  );
+}
+
+async function openAddUserModal() {
+  const lookups = await ensureUserLookups();
+  populateUserLookups(lookups);
+  el("user-modal-title").textContent = "Add New CDMS User";
+  el("user-modal-form").reset();
+  el("um-id").value = "";
+  el("um-role").disabled = false;
+  el("um-identifier").disabled = false;
+  el("um-pw-label").textContent = "Password (required on create)";
+  el("um-approved").checked = true;
+  el("um-suspended").checked = false;
+  el("um-extra-meta").textContent = "";
+  el("um-error").classList.add("hidden");
+  el("user-modal").classList.remove("hidden");
+}
+
+async function openEditUserModal(userId) {
+  const lookups = await ensureUserLookups();
+  populateUserLookups(lookups);
+  const { ok, data } = await api(`/api/ui/users/${encodeURIComponent(userId)}`);
+  if (!ok) {
+    showAlert(data.error || "Failed to load user details");
+    return;
+  }
+  const p = data.profile || {};
+  const info = data.user_info || {};
+  const rr = data.role_record || {};
+  el("user-modal-title").textContent = `Manage User: ${p.name || p.id}`;
+  el("um-id").value = p.id;
+  el("um-role").value = String(p.role ?? 0);
+  el("um-role").disabled = true;
+  el("um-identifier").value = rr.regimental_no || rr.staff_id || "";
+  el("um-identifier").disabled = true;
+  el("um-name").value = p.name || "";
+  el("um-email").value = p.email || "";
+  el("um-phone").value = p.phone_number || "";
+  el("um-password").value = "";
+  el("um-pw-label").textContent = "Reset Password (optional)";
+  el("um-unit").value = rr.unit_id || "";
+  el("um-institution").value = rr.institution_id || "";
+  el("um-rank").value = rr.rank ? String(rr.rank) : "";
+  el("um-gender").value = info.gender || "";
+  el("um-blood").value = info.blood_group || "";
+  el("um-city").value = info.city || "";
+  el("um-approved").checked = rr.is_approved ?? rr.login_access ?? true;
+  el("um-suspended").checked = Boolean(data.is_blocked);
+  const lastSignIn = data.auth?.last_sign_in_at ? data.auth.last_sign_in_at.slice(0, 19).replace("T", " ") : "Never";
+  el("um-extra-meta").textContent = `Profile ID: ${p.id} · Last Sign-In: ${lastSignIn}`;
+  el("um-error").classList.add("hidden");
+  el("user-modal").classList.remove("hidden");
+}
+
+async function loadGrafanaStatus() {
+  const { data } = await api("/api/ui/grafana-status");
+  el("open-grafana-link").href = data.grafana_url || "http://localhost:3001";
+  el("open-prom-link").href = data.prometheus_url || "http://localhost:9090";
+
+  const box = el("grafana-status-box");
+  const embedWrap = el("grafana-embed-wrap");
+  const gBadge = data.grafana_running ? `<span class="pill pill-ok">Running (:3001)</span>` : `<span class="pill pill-muted">Stopped</span>`;
+  const pBadge = data.prometheus_running ? `<span class="pill pill-ok">Running (:9090)</span>` : `<span class="pill pill-muted">Stopped</span>`;
+
+  box.innerHTML = `
+    <div class="uptime-row"><span>Grafana Backup Stack</span>${gBadge}</div>
+    <div class="uptime-row"><span>Prometheus Metrics Server</span>${pBadge}</div>
+    <div class="sql-banner" style="margin:6px 0 0;">
+      <div class="small"><strong>Switch or Run Both From <code>server/</code>:</strong></div>
+      <div class="small" style="margin-top:6px;">
+        Run BOTH Custom DevControl + Grafana together: <code>./local-test.sh both-up</code><br/>
+        Run Grafana Backup Stack only: <code>./local-test.sh grafana-up</code>
+      </div>
+    </div>
+  `;
+
+  if (data.grafana_running) {
+    embedWrap.classList.remove("hidden");
+    const iframe = el("grafana-iframe");
+    if (iframe.src !== data.grafana_url) iframe.src = data.grafana_url;
+  } else {
+    embedWrap.classList.add("hidden");
+  }
 }
 
 async function runEdgeAudit() {
@@ -568,6 +737,113 @@ async function boot() {
   el("logout-btn").addEventListener("click", async () => {
     await api("/api/ui/logout", { method: "POST" });
     showLogin();
+  });
+
+  el("open-forgot-btn").addEventListener("click", () => {
+    el("login-form").classList.add("hidden");
+    el("forgot-panel").classList.remove("hidden");
+    el("recover-error").classList.add("hidden");
+    el("recover-success").classList.add("hidden");
+  });
+  el("back-to-login-btn").addEventListener("click", () => {
+    el("forgot-panel").classList.add("hidden");
+    el("login-form").classList.remove("hidden");
+  });
+  el("recover-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    el("recover-error").classList.add("hidden");
+    const { ok, data } = await api("/api/ui/recover", {
+      method: "POST",
+      body: JSON.stringify({
+        username: el("rec-username").value.trim(),
+        recovery_code: el("rec-code").value.trim(),
+        new_password: el("rec-new-pw").value,
+      }),
+    });
+    if (!ok) {
+      el("recover-error").textContent = data.error || "Recovery failed";
+      el("recover-error").classList.remove("hidden");
+      return;
+    }
+    el("recover-new-key").textContent = data.new_secret_key;
+    el("recover-success").classList.remove("hidden");
+    el("recover-form").classList.add("hidden");
+    el("recover-continue-btn").onclick = () => showApp(data.username);
+  });
+  el("copy-recover-key-btn").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(el("recover-new-key").textContent);
+    el("copy-recover-key-btn").textContent = "Copied!";
+  });
+
+  el("switch-grafana-btn").addEventListener("click", () => switchTab("grafana"));
+  el("grafana-check-btn").addEventListener("click", loadGrafanaStatus);
+
+  el("users-search-btn").addEventListener("click", loadUsers);
+  el("users-role-filter").addEventListener("change", loadUsers);
+  el("open-add-user-btn").addEventListener("click", openAddUserModal);
+  el("close-user-modal").addEventListener("click", () => el("user-modal").classList.add("hidden"));
+  el("user-modal-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    el("um-error").classList.add("hidden");
+    const uid = el("um-id").value;
+    let res;
+    if (!uid) {
+      res = await api("/api/ui/users", {
+        method: "POST",
+        body: JSON.stringify({
+          Role: Number(el("um-role").value),
+          Identifier: el("um-identifier").value.trim(),
+          Name: el("um-name").value.trim(),
+          Email: el("um-email").value.trim(),
+          Phone: el("um-phone").value.trim(),
+          Password: el("um-password").value,
+          UnitId: el("um-unit").value || null,
+          InstitutionId: el("um-institution").value || null,
+          RankId: el("um-rank").value ? Number(el("um-rank").value) : null,
+          Gender: el("um-gender").value.trim() || null,
+          BloodGroup: el("um-blood").value.trim() || null,
+          IsApproved: el("um-approved").checked,
+          LoginAccess: el("um-approved").checked,
+        }),
+      });
+    } else {
+      res = await api(`/api/ui/users/${encodeURIComponent(uid)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          Name: el("um-name").value.trim(),
+          Email: el("um-email").value.trim(),
+          PhoneNumber: el("um-phone").value.trim(),
+          NewPassword: el("um-password").value || null,
+          UnitId: el("um-unit").value || null,
+          InstitutionId: el("um-institution").value || null,
+          RankId: el("um-rank").value ? Number(el("um-rank").value) : null,
+          Gender: el("um-gender").value.trim(),
+          BloodGroup: el("um-blood").value.trim(),
+          City: el("um-city").value.trim(),
+          IsApproved: el("um-approved").checked,
+          LoginAccess: el("um-approved").checked,
+          SuspendAccess: el("um-suspended").checked,
+        }),
+      });
+    }
+    if (!res.ok) {
+      el("um-error").textContent = res.data.error || "Save failed";
+      el("um-error").classList.remove("hidden");
+      return;
+    }
+    el("user-modal").classList.add("hidden");
+    loadUsers();
+  });
+
+  el("gen-recovery-codes-btn").addEventListener("click", async () => {
+    const { ok, data } = await api("/api/ui/security/generate-recovery-codes", { method: "POST" });
+    if (!ok) {
+      showAlert(data.error || "Failed to generate recovery codes");
+      return;
+    }
+    el("recovery-codes-grid").innerHTML = (data.recovery_codes || []).map((c) => `<code>${esc(c)}</code>`).join("");
+    el("recovery-codes-box").classList.remove("hidden");
+    loadSecurityInfo();
   });
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
