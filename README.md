@@ -48,15 +48,17 @@ cd server
 ## What You Can Control Inside the Web UI (`http://localhost:3002`)
 
 1. **Overview & Health**: Live total requests, average latency chart, 4xx/5xx error counts, Supabase reachability, memory usage, and automatic 30s uptime checks.
-2. **Speed Insights & Analytics**: Real browser Core Web Vitals (`LCP`, `FCP`, `CLS`, `INP`, `TTFB`) + per-endpoint traffic & latency breakdown.
-3. **Logs Explorer (Console Logs View + HTTP Table View)**: Live terminal stream showing real-time application console logs, runtime errors/stacktraces, HTTP status codes, and client **Device / Browser / OS** (`User-Agent`) info, plus clickable `Trace ID` links.
-4. **Events**: Chronological operational timeline tracking deploys, uptime state changes, feature flag toggles, firewall rule changes, and admin security/lockout events.
-5. **Distributed Traces**: Built-in OTLP/HTTP trace receiver (`POST /v1/traces`) storing request spans into SQLite (`devcontrol.db`).
-6. **Feature Flags**: One-click switches for `maintenance_mode`, `read_only_mode`, `registration_enabled`, `lms_enabled`, `camps_enabled`, `fallin_enabled`, `events_enabled`, `profile_edit_enabled`, plus custom flags.
-7. **Firewall & Access Control**: Block/allow IPs, users, or roles, flush backend policy cache, and track rate-limited requests.
-8. **Database Control**: Live row counts across all core Supabase tables, safe `read_only_mode` freeze button, and one-click SQL copy if `sql/control_plane.sql` hasn't been executed in Supabase yet.
-9. **Admin Security & Keys (3-Factor Protection)**: Requires **Username + Password + Secret Key** (PBKDF2-SHA256 hashed, 5-attempt / 15-min IP brute-force lockout). Generate a new 256-bit cryptographic Secret Key or rotate credentials directly inside the panel (automatically invalidating prior sessions).
-10. **CDN, Edge Audit & CI/CD**: Live security header & CDN cache audit against both Frontend & Backend URLs, plus Render/Vercel deploy hook triggers.
+2. **CDMS Users & Access Control**: List, search, inspect full details, **Add** (Cadet/ANO/Unit Staff/Officer/Group Staff), **Modify** (including password reset & approval), **Suspend/Unblock** (immediately blocks login & active sessions), and **Delete** CDMS users.
+3. **Speed Insights & Analytics**: Real browser Core Web Vitals (`LCP`, `FCP`, `CLS`, `INP`, `TTFB`) + per-endpoint traffic & latency breakdown.
+4. **Logs Explorer (Console Logs View + HTTP Table View)**: Live terminal stream showing real-time application console logs, runtime errors/stacktraces, HTTP status codes, and client **Device / Browser / OS** (`User-Agent`) info, plus clickable `Trace ID` links.
+5. **Events**: Chronological operational timeline tracking deploys, uptime state changes, feature flag toggles, firewall/user rule changes, and admin security/lockout events.
+6. **Distributed Traces**: Built-in OTLP/HTTP trace receiver (`POST /v1/traces`) storing request spans into SQLite (`devcontrol.db`).
+7. **Feature Flags**: One-click switches for `maintenance_mode`, `read_only_mode`, `registration_enabled`, `lms_enabled`, `camps_enabled`, `fallin_enabled`, `events_enabled`, `profile_edit_enabled`, plus custom flags.
+8. **Firewall & IP Rules**: Block/allow IPs, users, or roles, flush backend policy cache, and track rate-limited requests.
+9. **Database Control**: Live row counts across all core Supabase tables, safe `read_only_mode` freeze button, and one-click SQL copy if `sql/control_plane.sql` hasn't been executed in Supabase yet.
+10. **Grafana Stack (Backup View Switcher)**: One-click topbar switch checking live Grafana (`:3001`) / Prometheus (`:9090`) status and embedding Grafana inside the UI when running `./local-test.sh both-up` or `./local-test.sh grafana-up`.
+11. **Admin Security, Recovery & Keys (3-Factor Protection)**: Requires **Username + Password + Secret Key** (PBKDF2-SHA256 hashed, 5-attempt / 15-min IP lockout). Includes **Forgot Credentials** browser recovery using a saved One-Time Recovery Code (`dcms_rec_...`) or server `DEVCONTROL_ADMIN_KEY`, plus `--reset-from-env` / `--rotate-key` CLI recovery.
+12. **CDN, Edge Audit & CI/CD**: Live security header & CDN cache audit against both Frontend & Backend URLs, plus Render/Vercel deploy hook triggers.
 
 ---
 

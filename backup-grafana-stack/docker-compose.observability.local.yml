@@ -23,6 +23,9 @@ services:
       - ./.local-data/tempo:/var/tempo
 
   grafana:
+    environment:
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_SECURITY_COOKIE_SAMESITE: "lax"
     volumes:
       - ./.local-data/grafana:/var/lib/grafana
       - ./backup-grafana-stack/observability/grafana/provisioning:/etc/grafana/provisioning:ro

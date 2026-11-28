@@ -90,8 +90,6 @@ services:
       VERCEL_DEPLOY_HOOK_URL: ${VERCEL_DEPLOY_HOOK_URL:-}
     ports:
       - "127.0.0.1:3002:3002"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
       - devcontrol-data:/data
     networks:

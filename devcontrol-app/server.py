@@ -174,19 +174,19 @@ def init_db() -> None:
                 password_hash TEXT NOT NULL,
                 secret_key_hash TEXT NOT NULL,
                 secret_key_prefix TEXT NOT NULL,
+                recovery_code_hash TEXT,
+                recovery_code_prefix TEXT,
                 key_version INTEGER NOT NULL DEFAULT 1,
                 updated_at_utc TEXT NOT NULL
             );
-
-            CREATE TABLE IF NOT EXISTS admin_recovery_codes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                code_hash TEXT NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0,
-                created_at_utc TEXT NOT NULL,
-                used_at_utc TEXT
-            );
             """
         )
+
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(admin_auth)").fetchall()}
+        if "recovery_code_hash" not in cols:
+            conn.execute("ALTER TABLE admin_auth ADD COLUMN recovery_code_hash TEXT")
+        if "recovery_code_prefix" not in cols:
+            conn.execute("ALTER TABLE admin_auth ADD COLUMN recovery_code_prefix TEXT")
 
         existing = conn.execute("SELECT id FROM admin_auth WHERE id = 1").fetchone()
         if existing is None:
@@ -657,91 +657,49 @@ class DevControlHandler(BaseHTTPRequestHandler):
             client_ip = self._client_ip()
             locked, remaining = check_login_lockout(client_ip)
             if locked:
-                self._send_json(429, {"error": f"Too many failed attempts. Locked for {remaining}s."})
+                self._send_json(429, {"error": f"Too many failed recovery attempts. Locked for {remaining}s."})
                 return
             try:
                 body = self._read_json_body()
-                username = str(body.get("username") or "").strip()
-                rec_code = str(body.get("recovery_code") or "").strip().upper()
+                rec_key = str(body.get("recovery_key") or "").strip()
+                new_user = str(body.get("new_username") or "").strip()
                 new_pw = str(body.get("new_password") or "")
                 admin = get_admin_record()
 
-                if not hmac.compare_digest(username, admin["username"]) or len(new_pw) < 8:
+                master_ok = bool(BACKEND_ADMIN_KEY) and hmac.compare_digest(rec_key, BACKEND_ADMIN_KEY)
+                code_ok = bool(admin.get("recovery_code_hash")) and pbkdf2_verify(rec_key, admin["recovery_code_hash"])
+
+                if not (master_ok or code_ok):
                     fails = register_failed_login(client_ip)
-                    self._send_json(400, {"error": f"Invalid username or new password < 8 chars ({fails}/{MAX_FAILED_ATTEMPTS})"})
+                    record_event("SECURITY", "WARN", "Failed admin account recovery attempt", f"Attempt {fails}/{MAX_FAILED_ATTEMPTS} from {client_ip}", actor=client_ip)
+                    self._send_json(403, {"error": f"Invalid Recovery Code or Master DEVCONTROL_ADMIN_KEY ({fails}/{MAX_FAILED_ATTEMPTS})"})
                     return
 
-                unused = db_query("SELECT id, code_hash FROM admin_recovery_codes WHERE used = 0")
-                matched_id = None
-                for row in unused:
-                    if pbkdf2_verify(rec_code, row["code_hash"]):
-                        matched_id = row["id"]
-                        break
-
-                if matched_id is None:
-                    fails = register_failed_login(client_ip)
-                    record_event("SECURITY", "WARN", "Failed recovery code attempt", f"Attempt {fails} from {client_ip}", actor=username)
-                    self._send_json(401, {"error": f"Invalid or already-used recovery code ({fails}/{MAX_FAILED_ATTEMPTS})"})
+                if not new_user or len(new_pw) < 8:
+                    self._send_json(400, {"error": "Provide a username and new password (min 8 characters)."})
                     return
 
-                clear_failed_logins(client_ip)
-                now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
                 new_secret = f"dcms_sec_{secrets.token_urlsafe(32)}"
                 prefix = new_secret[:12] + "***"
                 new_ver = int(admin["key_version"]) + 1
-
-                db_execute("UPDATE admin_recovery_codes SET used = 1, used_at_utc = ? WHERE id = ?", (now_iso, matched_id))
+                now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
                 db_execute(
-                    "UPDATE admin_auth SET password_hash = ?, secret_key_hash = ?, secret_key_prefix = ?, key_version = ?, updated_at_utc = ? WHERE id = 1",
-                    (pbkdf2_hash(new_pw), pbkdf2_hash(new_secret), prefix, new_ver, now_iso),
+                    "UPDATE admin_auth SET username = ?, password_hash = ?, secret_key_hash = ?, secret_key_prefix = ?, "
+                    "recovery_code_hash = CASE WHEN ? THEN NULL ELSE recovery_code_hash END, "
+                    "recovery_code_prefix = CASE WHEN ? THEN NULL ELSE recovery_code_prefix END, "
+                    "key_version = ?, updated_at_utc = ? WHERE id = 1",
+                    (new_user, pbkdf2_hash(new_pw), pbkdf2_hash(new_secret), prefix, 1 if code_ok else 0, 1 if code_ok else 0, new_ver, now_iso),
                 )
-                rem_rows = db_query("SELECT COUNT(*) AS cnt FROM admin_recovery_codes WHERE used = 0")
-                rem = rem_rows[0]["cnt"] if rem_rows else 0
-                token = sign_token(admin["username"], new_ver)
-                cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
-                record_event("SECURITY", "WARN", "Admin account recovered via offline backup code", f"New key v{new_ver} minted from {client_ip}", actor=admin["username"])
-                self._send_json(
-                    200,
-                    {
-                        "recovered": True,
-                        "username": admin["username"],
-                        "new_secret_key": new_secret,
-                        "key_version": new_ver,
-                        "recovery_codes_remaining": rem,
-                    },
-                    {"Set-Cookie": cookie_val},
-                )
+                clear_failed_logins(client_ip)
+                method_used = "one-time recovery code" if code_ok else "master DEVCONTROL_ADMIN_KEY"
+                record_event("SECURITY", "WARN", "Admin credentials recovered & rotated", f"Recovered via {method_used} from {client_ip}; new user='{new_user}' (v{new_ver})", actor=new_user)
+                self._send_json(200, {"recovered": True, "username": new_user, "new_secret_key": new_secret, "key_version": new_ver})
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
             return
 
         actor = self._require_auth()
         if not actor:
-            return
-
-        if path == "/api/ui/security/generate-recovery-codes":
-            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-            plain_codes = [
-                f"DCMS-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
-                for _ in range(8)
-            ]
-            with DB_LOCK, sqlite3.connect(DB_PATH) as conn:
-                conn.execute("DELETE FROM admin_recovery_codes WHERE used = 0")
-                conn.executemany(
-                    "INSERT INTO admin_recovery_codes (code_hash, used, created_at_utc) VALUES (?, 0, ?)",
-                    [(pbkdf2_hash(c), now_iso) for c in plain_codes],
-                )
-                conn.commit()
-            record_event("SECURITY", "INFO", "Generated 8 single-use offline recovery codes", "", actor=actor)
-            self._send_json(200, {"recovery_codes": plain_codes, "count": len(plain_codes)})
-            return
-
-        if path == "/api/ui/users":
-            body = self._read_json_body()
-            code, resp = backend_call("POST", "/api/devcontrol/users", body, timeout=20)
-            if code in (200, 201):
-                record_event("USERS", "INFO", f"Created CDMS user: {body.get('Identifier')}", f"Role={body.get('Role')}, Email={body.get('Email')}", actor=actor)
-            self._send_json(code, resp)
             return
 
         if path == "/api/ui/security/rotate-key":
@@ -787,6 +745,43 @@ class DevControlHandler(BaseHTTPRequestHandler):
             cookie_val = f"dcms_devcontrol_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
             record_event("SECURITY", "INFO", "Admin username/password updated", f"Updated to '{new_user}' (v{new_ver})", actor=actor)
             self._send_json(200, {"updated": True, "username": new_user, "key_version": new_ver}, {"Set-Cookie": cookie_val})
+            return
+
+        if path == "/api/ui/security/generate-recovery-code":
+            rec_code = f"dcms_rec_{secrets.token_urlsafe(24)}"
+            rec_prefix = rec_code[:12] + "***"
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+            db_execute(
+                "UPDATE admin_auth SET recovery_code_hash = ?, recovery_code_prefix = ?, updated_at_utc = ? WHERE id = 1",
+                (pbkdf2_hash(rec_code), rec_prefix, now_iso),
+            )
+            record_event("SECURITY", "INFO", "One-time recovery code generated", f"Prefix {rec_prefix}", actor=actor)
+            self._send_json(200, {"recovery_code": rec_code, "recovery_code_prefix": rec_prefix})
+            return
+
+        if path == "/api/ui/users":
+            body = self._read_json_body()
+            code, resp = backend_call("POST", "/api/devcontrol/users", body)
+            if code in (200, 201):
+                record_event("SECURITY", "INFO", f"CDMS user created: {body.get('LoginId') or body.get('Email')}", f"Role={body.get('Role')}", actor=actor)
+            self._send_json(code, resp)
+            return
+
+        if path.startswith("/api/ui/users/") and path.endswith("/block"):
+            uid = urllib.parse.quote(path[len("/api/ui/users/") : -len("/block")])
+            body = self._read_json_body()
+            code, resp = backend_call("POST", f"/api/devcontrol/users/{uid}/block", body)
+            if code == 200:
+                record_event("SECURITY", "WARN", f"CDMS user suspended: {uid}", str(body.get("Reason") or ""), actor=actor)
+            self._send_json(code, resp)
+            return
+
+        if path.startswith("/api/ui/users/") and path.endswith("/unblock"):
+            uid = urllib.parse.quote(path[len("/api/ui/users/") : -len("/unblock")])
+            code, resp = backend_call("POST", f"/api/devcontrol/users/{uid}/unblock", {})
+            if code == 200:
+                record_event("SECURITY", "INFO", f"CDMS user unblocked: {uid}", "", actor=actor)
+            self._send_json(code, resp)
             return
 
         if path.startswith("/api/ui/flags/"):
@@ -858,15 +853,9 @@ class DevControlHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/ui/users/"):
             uid = urllib.parse.quote(path[len("/api/ui/users/") :])
             body = self._read_json_body()
-            code, resp = backend_call("PUT", f"/api/devcontrol/users/{uid}", body, timeout=20)
+            code, resp = backend_call("PUT", f"/api/devcontrol/users/{uid}", body)
             if code == 200:
-                susp = body.get("SuspendAccess")
-                if susp is True:
-                    record_event("SECURITY", "WARN", "CDMS user access suspended", f"User ID={uid}", actor=actor)
-                elif susp is False:
-                    record_event("SECURITY", "INFO", "CDMS user access restored", f"User ID={uid}", actor=actor)
-                else:
-                    record_event("USERS", "INFO", "Updated CDMS user profile", f"User ID={uid}", actor=actor)
+                record_event("SYSTEM", "INFO", f"CDMS user updated: {uid}", "", actor=actor)
             self._send_json(code, resp)
             return
         self._send_json(404, {"error": "Unknown route"})
@@ -877,18 +866,18 @@ class DevControlHandler(BaseHTTPRequestHandler):
         actor = self._require_auth()
         if not actor:
             return
+        if path.startswith("/api/ui/users/"):
+            uid = urllib.parse.quote(path[len("/api/ui/users/") :])
+            code, resp = backend_call("DELETE", f"/api/devcontrol/users/{uid}")
+            if code == 200:
+                record_event("SECURITY", "WARN", f"CDMS user deleted: {uid}", "", actor=actor)
+            self._send_json(code, resp)
+            return
         if path.startswith("/api/ui/access/"):
             rule_id = urllib.parse.quote(path[len("/api/ui/access/") :])
             code, resp = backend_call("DELETE", f"/api/devcontrol/access-rules/{rule_id}")
             if code == 200:
                 record_event("SECURITY", "INFO", "Access rule removed", f"Rule ID={rule_id}", actor=actor)
-            self._send_json(code, resp)
-            return
-        if path.startswith("/api/ui/users/"):
-            uid = urllib.parse.quote(path[len("/api/ui/users/") :])
-            code, resp = backend_call("DELETE", f"/api/devcontrol/users/{uid}", timeout=20)
-            if code == 200:
-                record_event("USERS", "WARN", "Deleted CDMS user account", f"User ID={uid}", actor=actor)
             self._send_json(code, resp)
             return
         self._send_json(404, {"error": "Unknown route"})
@@ -972,61 +961,59 @@ class DevControlHandler(BaseHTTPRequestHandler):
 
         if path == "/api/ui/security/info":
             admin = get_admin_record()
-            rem_rows = db_query("SELECT COUNT(*) AS cnt FROM admin_recovery_codes WHERE used = 0")
             self._send_json(
                 200,
                 {
                     "username": admin["username"],
                     "secret_key_prefix": admin["secret_key_prefix"],
+                    "recovery_code_prefix": admin.get("recovery_code_prefix") or "Not generated yet",
                     "key_version": admin["key_version"],
                     "updated_at_utc": admin["updated_at_utc"],
-                    "recovery_codes_remaining": rem_rows[0]["cnt"] if rem_rows else 0,
                     "lockout_policy": f"{MAX_FAILED_ATTEMPTS} failed attempts -> {LOCKOUT_SECONDS // 60} min IP lockout",
                     "auth_factors": ["Username", "PBKDF2 Password", "Rotatable Secret Key"],
                 },
             )
             return
 
-        if path == "/api/ui/users/lookups":
-            code, resp = backend_call("GET", "/api/devcontrol/users/lookups", timeout=15)
+        if path == "/api/ui/users/meta":
+            code, resp = backend_call("GET", "/api/devcontrol/users/meta")
             self._send_json(code, resp)
             return
 
         if path == "/api/ui/users":
-            query = urllib.parse.urlencode(
-                {k: v[0] for k, v in qs.items() if v and k in ("role", "search", "limit")}
-            )
-            code, resp = backend_call("GET", f"/api/devcontrol/users?{query}", timeout=15)
+            q = urllib.parse.urlencode({
+                "role": qs.get("role", [""])[0],
+                "search": qs.get("search", [""])[0],
+                "limit": qs.get("limit", ["200"])[0],
+            })
+            code, resp = backend_call("GET", f"/api/devcontrol/users?{q}")
             self._send_json(code, resp)
             return
 
         if path.startswith("/api/ui/users/"):
             uid = urllib.parse.quote(path[len("/api/ui/users/") :])
-            code, resp = backend_call("GET", f"/api/devcontrol/users/{uid}", timeout=15)
+            code, resp = backend_call("GET", f"/api/devcontrol/users/{uid}")
             self._send_json(code, resp)
             return
 
         if path == "/api/ui/grafana-status":
-            graf_probes = [
-                probe_http("http://grafana:3000/api/health", timeout=2),
-                probe_http("http://host.docker.internal:3001/api/health", timeout=2),
-                probe_http("http://localhost:3001/api/health", timeout=2),
-            ]
-            prom_probes = [
-                probe_http("http://prometheus:9090/-/ready", timeout=2),
-                probe_http("http://host.docker.internal:9090/-/ready", timeout=2),
-                probe_http("http://localhost:9090/-/ready", timeout=2),
-            ]
-            graf_up = any(p["ok"] for p in graf_probes)
-            prom_up = any(p["ok"] for p in prom_probes)
+            gf_url = os.getenv("GRAFANA_INTERNAL_URL") or "http://host.docker.internal:3001"
+            prom_url = os.getenv("PROMETHEUS_INTERNAL_URL") or "http://host.docker.internal:9090"
+            gf_probe = probe_http(f"{gf_url}/api/health", timeout=2)
+            if not gf_probe["ok"]:
+                gf_probe = probe_http("http://localhost:3001/api/health", timeout=2)
+            prom_probe = probe_http(f"{prom_url}/-/ready", timeout=2)
+            if not prom_probe["ok"]:
+                prom_probe = probe_http("http://localhost:9090/-/ready", timeout=2)
             self._send_json(
                 200,
                 {
-                    "grafana_running": graf_up,
-                    "prometheus_running": prom_up,
-                    "grafana_url": "http://localhost:3001",
-                    "prometheus_url": "http://localhost:9090",
-                    "backup_folder": "server/backup-grafana-stack/",
+                    "grafana_online": gf_probe["ok"],
+                    "prometheus_online": prom_probe["ok"],
+                    "grafana_public_url": "http://localhost:3001",
+                    "prometheus_public_url": "http://localhost:9090",
+                    "switch_cmd_grafana_only": "cd server && ./local-test.sh grafana-up",
+                    "switch_cmd_both": "cd server && ./local-test.sh both-up",
                 },
             )
             return

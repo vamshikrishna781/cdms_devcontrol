@@ -21,35 +21,33 @@
         <input id="secret-key-input" type="password" placeholder="Secret Key (rotatable inside panel)" autocomplete="off" required />
         <div id="login-error" class="error-banner hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Verify & Unlock</button>
-        <button type="button" id="open-forgot-btn" class="btn btn-ghost btn-full" style="margin-top:8px;">Forgot Password or Secret Key?</button>
       </form>
 
-      <div id="forgot-panel" class="hidden" style="margin-top:12px;">
-        <h3 style="margin:0 0 6px;font-size:1.05rem;">Recover Admin Access</h3>
-        <p class="muted small">Use a single-use offline <strong>Recovery Code</strong> (generated in Admin Security) to reset your password and mint a new Secret Key, OR run the server recovery command below.</p>
-        <form id="recover-form">
-          <label for="rec-username">Admin Username</label>
-          <input id="rec-username" type="text" placeholder="admin" required />
-          <label for="rec-code">Offline Recovery Code</label>
-          <input id="rec-code" type="text" placeholder="DCMS-XXXX-XXXX" required />
-          <label for="rec-new-pw">New Strong Password (min 8 chars)</label>
-          <input id="rec-new-pw" type="password" placeholder="New Password" required />
+      <div style="text-align:center;margin-top:12px;">
+        <button id="toggle-recover-btn" type="button" class="link-btn">Forgot Username, Password, or Secret Key?</button>
+      </div>
+
+      <div id="recover-box" class="recover-box hidden">
+        <h3>Secure Credential Recovery</h3>
+        <p class="muted small">Enter your saved <strong>One-Time Recovery Code</strong> (<code>dcms_rec_...</code>) or server master <code>DEVCONTROL_ADMIN_KEY</code> (from <code>server/.env</code> / Render env vars) to reset your login & mint a new Secret Key.</p>
+        <form id="recover-form" class="stack-gap">
+          <input id="rec-key-input" type="password" placeholder="One-Time Recovery Code or DEVCONTROL_ADMIN_KEY" required />
+          <input id="rec-user-input" type="text" placeholder="New Admin Username (e.g. admin)" required />
+          <input id="rec-pw-input" type="password" placeholder="New Password (min 8 chars)" required />
           <div id="recover-error" class="error-banner hidden"></div>
-          <button type="submit" class="btn btn-primary btn-full">Recover & Mint New Secret Key</button>
+          <button type="submit" class="btn btn-secondary btn-full">Reset Credentials & Mint Secret Key</button>
         </form>
         <div id="recover-success" class="secret-reveal hidden">
-          <div class="small"><strong>Recovered! Save your new Secret Key now:</strong></div>
+          <div class="small"><strong>Recovered! Copy your new Secret Key and log in above:</strong></div>
           <div class="secret-row">
-            <code id="recover-new-key"></code>
-            <button type="button" id="copy-recover-key-btn" class="btn btn-secondary">Copy</button>
+            <code id="recover-new-secret"></code>
+            <button id="copy-recover-secret-btn" type="button" class="btn btn-secondary">Copy</button>
           </div>
-          <button type="button" id="recover-continue-btn" class="btn btn-primary btn-full" style="margin-top:10px;">Continue to Dashboard</button>
         </div>
-        <div class="sql-banner" style="margin-top:14px;margin-bottom:0;">
-          <div class="small"><strong>No recovery code saved?</strong> Run on your server host:</div>
-          <code style="display:block;margin-top:6px;white-space:pre-wrap;">docker exec dcms-devcontrol python3 /app/devcontrol-app/server.py --reset-from-env</code>
+        <div class="muted small" style="margin-top:10px;">
+          <strong>No key?</strong> On the server terminal run:<br/>
+          <code>docker exec dcms-devcontrol python3 /app/devcontrol-app/server.py --reset-from-env</code>
         </div>
-        <button type="button" id="back-to-login-btn" class="btn btn-ghost btn-full" style="margin-top:10px;">Back to Login</button>
       </div>
     </div>
   </div>
@@ -62,16 +60,16 @@
       </div>
       <nav class="nav-list" id="nav-list">
         <button class="nav-item active" data-tab="overview">Overview & Health</button>
+        <button class="nav-item" data-tab="users">CDMS Users & Access</button>
         <button class="nav-item" data-tab="analytics">Speed Insights & Analytics</button>
         <button class="nav-item" data-tab="logs">Logs Explorer</button>
         <button class="nav-item" data-tab="events">Events</button>
         <button class="nav-item" data-tab="traces">Distributed Traces</button>
         <button class="nav-item" data-tab="flags">Feature Flags</button>
-        <button class="nav-item" data-tab="users">CDMS Users</button>
-        <button class="nav-item" data-tab="firewall">Firewall & Access</button>
+        <button class="nav-item" data-tab="firewall">Firewall & IP Rules</button>
         <button class="nav-item" data-tab="database">Database Control</button>
-        <button class="nav-item" data-tab="security">Admin Security & Keys</button>
         <button class="nav-item" data-tab="grafana">Grafana Stack (Backup)</button>
+        <button class="nav-item" data-tab="security">Admin Security & Keys</button>
         <button class="nav-item" data-tab="edge">CDN, Edge & CI/CD</button>
       </nav>
       <div class="sidebar-footer">
@@ -88,7 +86,7 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <button id="switch-grafana-btn" class="btn btn-ghost">Switch to Grafana View</button>
+          <button id="quick-grafana-switch" class="btn btn-ghost">Switch to Grafana View</button>
           <label class="toggle-inline">
             <input type="checkbox" id="auto-refresh-toggle" checked />
             <span>Auto-refresh (3s)</span>
@@ -134,6 +132,33 @@
         </div>
       </section>
 
+      <!-- TAB: CDMS USERS & ACCESS CONTROL -->
+      <section id="tab-users" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <input id="users-search" type="search" placeholder="Search name, regimental no / staff ID, email, phone..." />
+            <select id="users-role-filter">
+              <option value="">All Roles</option>
+              <option value="0">Cadets (Role 0)</option>
+              <option value="1">ANO / CTO (Role 1)</option>
+              <option value="2">Unit Staff (Role 2)</option>
+              <option value="3">Officers / CO (Role 3)</option>
+              <option value="4">Group Staff (Role 4)</option>
+            </select>
+            <button id="users-search-btn" class="btn btn-secondary">Search</button>
+            <button id="open-add-user-btn" class="btn btn-primary">+ Add CDMS User</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Name</th><th>Role</th><th>Reg / Staff ID</th><th>Email & Phone</th><th>Unit</th><th>Access Status</th><th>Actions</th></tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- TAB: SPEED INSIGHTS & ANALYTICS -->
       <section id="tab-analytics" class="tab-panel">
         <div class="card">
@@ -158,7 +183,7 @@
         </div>
       </section>
 
-      <!-- TAB: LOGS EXPLORER (TABLE + LIVE CONSOLE VIEW) -->
+      <!-- TAB: LOGS EXPLORER -->
       <section id="tab-logs" class="tab-panel">
         <div class="card">
           <div class="toolbar">
@@ -250,34 +275,7 @@
         <div id="flags-grid" class="flag-grid"></div>
       </section>
 
-      <!-- TAB: CDMS USERS -->
-      <section id="tab-users" class="tab-panel">
-        <div class="card">
-          <div class="toolbar">
-            <input id="users-search" type="search" placeholder="Search name, Regimental/Staff ID, email, phone..." />
-            <select id="users-role-filter">
-              <option value="">All Roles</option>
-              <option value="0">Cadet (0)</option>
-              <option value="1">ANO / CTO (1)</option>
-              <option value="2">Unit Staff (2)</option>
-              <option value="3">Officer CO/AO (3)</option>
-              <option value="4">Group Staff (4)</option>
-            </select>
-            <button id="users-search-btn" class="btn btn-secondary">Filter</button>
-            <button id="open-add-user-btn" class="btn btn-primary">+ Add CDMS User</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr><th>Name</th><th>Role</th><th>ID / Regimental No</th><th>Email & Phone</th><th>Access Status</th><th>Actions</th></tr>
-              </thead>
-              <tbody id="users-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: FIREWALL & ACCESS CONTROL -->
+      <!-- TAB: FIREWALL & IP RULES -->
       <section id="tab-firewall" class="tab-panel">
         <div id="firewall-sql-banner" class="sql-banner hidden"></div>
         <div class="card">
@@ -335,29 +333,47 @@
         </div>
       </section>
 
+      <!-- TAB: GRAFANA BACKUP VIEW SWITCHER -->
+      <section id="tab-grafana" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Switch Between Custom DevControl & Backup Grafana Stack</h3>
+            <div class="btn-group">
+              <button id="check-grafana-btn" class="btn btn-secondary">Check Status</button>
+              <a id="open-grafana-link" href="http://localhost:3001" target="_blank" rel="noreferrer" class="btn btn-primary" style="text-decoration:none;">Open Grafana (:3001)</a>
+              <a href="http://localhost:9090" target="_blank" rel="noreferrer" class="btn btn-secondary" style="text-decoration:none;">Open Prometheus (:9090)</a>
+            </div>
+          </div>
+          <div id="grafana-status-box" class="stack-gap muted small">Checking backup Grafana / Prometheus availability...</div>
+        </div>
+        <div id="grafana-embed-card" class="card hidden">
+          <div class="card-header">
+            <h3>Live Embedded Grafana View (<code>server/backup-grafana-stack</code>)</h3>
+            <span class="muted small">Login: <code>admin</code> / <code>GRAFANA_ADMIN_PASSWORD</code></span>
+          </div>
+          <iframe id="grafana-iframe" title="Grafana Backup Stack" style="width:100%;height:640px;border:1px solid var(--border);border-radius:8px;background:#0b1120;"></iframe>
+        </div>
+      </section>
+
       <!-- TAB: ADMIN SECURITY & SECRET KEY GENERATOR -->
       <section id="tab-security" class="tab-panel">
         <div class="two-col">
           <div class="card">
             <div class="card-header">
-              <h3>3-Factor Secret Key Generator</h3>
+              <h3>3-Factor Secret Key & Recovery Generator</h3>
               <span class="pill pill-ok">PBKDF2-SHA256 · 260k rounds</span>
             </div>
             <div id="security-summary" class="stack-gap muted small">Loading security profile...</div>
             <div class="btn-group" style="margin-top:14px;">
               <button id="rotate-key-btn" class="btn btn-primary">Generate New Secret Key</button>
-              <button id="gen-recovery-codes-btn" class="btn btn-secondary">Generate 8 Recovery Codes</button>
+              <button id="gen-recovery-btn" class="btn btn-secondary">Generate One-Time Recovery Code</button>
             </div>
             <div id="rotated-key-box" class="secret-reveal hidden">
-              <div class="small"><strong>Copy & save your new Secret Key now (shown once!):</strong></div>
+              <div class="small"><strong id="rotated-key-label">Copy & save now (shown once!):</strong></div>
               <div class="secret-row">
                 <code id="rotated-key-value"></code>
                 <button id="copy-rotated-key-btn" class="btn btn-secondary">Copy</button>
               </div>
-            </div>
-            <div id="recovery-codes-box" class="secret-reveal hidden">
-              <div class="small"><strong>Save these 8 single-use Offline Recovery Codes (shown once!):</strong></div>
-              <div id="recovery-codes-grid" class="codes-grid"></div>
             </div>
           </div>
 
@@ -373,24 +389,6 @@
               <button type="submit" class="btn btn-secondary">Update Credentials</button>
               <div id="creds-update-msg" class="small muted"></div>
             </form>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: GRAFANA BACKUP STACK SWITCHER -->
-      <section id="tab-grafana" class="tab-panel">
-        <div class="card">
-          <div class="card-header">
-            <h3>Backup Grafana + Prometheus + Loki + Tempo Stack</h3>
-            <div class="btn-group">
-              <button id="grafana-check-btn" class="btn btn-secondary">Check Live Status</button>
-              <a id="open-grafana-link" href="http://localhost:3001" target="_blank" rel="noreferrer" class="btn btn-primary">Open Grafana (:3001)</a>
-              <a id="open-prom-link" href="http://localhost:9090" target="_blank" rel="noreferrer" class="btn btn-ghost">Prometheus (:9090)</a>
-            </div>
-          </div>
-          <div id="grafana-status-box" class="stack-gap">Checking Grafana & Prometheus containers...</div>
-          <div id="grafana-embed-wrap" class="hidden" style="margin-top:14px;">
-            <iframe id="grafana-iframe" title="Grafana View" src="about:blank" class="grafana-frame"></iframe>
           </div>
         </div>
       </section>
@@ -424,78 +422,94 @@
   </div>
 
   <!-- MODAL: ADD / EDIT CDMS USER -->
-  <div id="user-modal" class="modal-backdrop hidden">
+  <div id="user-form-modal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="card-header">
-        <h3 id="user-modal-title">CDMS User Details</h3>
-        <button type="button" id="close-user-modal" class="btn btn-ghost">Close</button>
+        <h3 id="user-modal-title">Add CDMS User</h3>
+        <button type="button" class="btn btn-ghost" id="close-user-modal">Close</button>
       </div>
-      <form id="user-modal-form" class="modal-grid">
-        <input type="hidden" id="um-id" />
-        <div>
-          <label class="small muted">Role</label>
-          <select id="um-role">
-            <option value="0">Cadet (0)</option>
-            <option value="1">ANO / CTO (1)</option>
-            <option value="2">Unit Staff (2)</option>
-            <option value="3">Officer (3)</option>
-            <option value="4">Group Staff (4)</option>
-          </select>
+      <form id="cdms-user-form" class="stack-gap">
+        <input type="hidden" id="u-id" />
+        <div class="two-col-tight">
+          <div>
+            <label class="small muted">Role</label>
+            <select id="u-role">
+              <option value="0">Cadet (Role 0)</option>
+              <option value="1">ANO / CTO (Role 1)</option>
+              <option value="2">Unit Staff (Role 2)</option>
+              <option value="3">Officer / CO (Role 3)</option>
+              <option value="4">Group Staff (Role 4)</option>
+            </select>
+          </div>
+          <div>
+            <label class="small muted">Regimental No / Staff ID</label>
+            <input id="u-login-id" type="text" placeholder="e.g. AP2025SDIA0150099 or ANO005" required />
+          </div>
         </div>
-        <div>
-          <label class="small muted">Regimental / Staff ID</label>
-          <input id="um-identifier" type="text" placeholder="AP2025SD... or ANO005" required />
+        <div class="two-col-tight">
+          <div>
+            <label class="small muted">Full Name</label>
+            <input id="u-name" type="text" required />
+          </div>
+          <div>
+            <label class="small muted">Email</label>
+            <input id="u-email" type="text" required />
+          </div>
         </div>
-        <div>
-          <label class="small muted">Full Name</label>
-          <input id="um-name" type="text" required />
+        <div class="two-col-tight">
+          <div>
+            <label class="small muted">Phone (+91...)</label>
+            <input id="u-phone" type="text" placeholder="+919876543210" />
+          </div>
+          <div>
+            <label class="small muted" id="u-pw-label">Password (required for new)</label>
+            <input id="u-password" type="password" placeholder="Min 6 chars (blank keeps existing)" />
+          </div>
         </div>
-        <div>
-          <label class="small muted">Email</label>
-          <input id="um-email" type="text" required />
+        <div class="two-col-tight">
+          <div>
+            <label class="small muted">Unit</label>
+            <select id="u-unit"></select>
+          </div>
+          <div>
+            <label class="small muted">Rank (ID for Cadet or text for Staff/Officer)</label>
+            <input id="u-rank" type="text" placeholder="1 or Lt. / Hav / Col" />
+          </div>
         </div>
-        <div>
-          <label class="small muted">Phone</label>
-          <input id="um-phone" type="text" placeholder="+91..." />
+        <div class="two-col-tight">
+          <div>
+            <label class="small muted">Gender / Blood Group</label>
+            <div style="display:flex;gap:6px;">
+              <input id="u-gender" type="text" placeholder="Male/Female" />
+              <input id="u-blood" type="text" placeholder="O+" />
+            </div>
+          </div>
+          <div>
+            <label class="small muted">City / State</label>
+            <div style="display:flex;gap:6px;">
+              <input id="u-city" type="text" placeholder="City" />
+              <input id="u-state" type="text" placeholder="State" />
+            </div>
+          </div>
         </div>
-        <div>
-          <label class="small muted" id="um-pw-label">Password (required on create)</label>
-          <input id="um-password" type="password" placeholder="Leave blank to keep unchanged" />
+        <div class="btn-group">
+          <label class="toggle-inline"><input id="u-approved" type="checkbox" checked /> Approved (Cadet)</label>
+          <label class="toggle-inline"><input id="u-login-access" type="checkbox" checked /> Login Access (Unit Staff)</label>
         </div>
-        <div>
-          <label class="small muted">Unit</label>
-          <select id="um-unit"></select>
-        </div>
-        <div>
-          <label class="small muted">Institution</label>
-          <select id="um-institution"></select>
-        </div>
-        <div>
-          <label class="small muted">Rank</label>
-          <select id="um-rank"></select>
-        </div>
-        <div>
-          <label class="small muted">Gender</label>
-          <input id="um-gender" type="text" placeholder="Male / Female" />
-        </div>
-        <div>
-          <label class="small muted">Blood Group</label>
-          <input id="um-blood" type="text" placeholder="O+" />
-        </div>
-        <div>
-          <label class="small muted">City</label>
-          <input id="um-city" type="text" />
-        </div>
-        <div style="grid-column:1 / -1;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
-          <label class="toggle-inline"><input type="checkbox" id="um-approved" checked /> Approved / Login Access Enabled</label>
-          <label class="toggle-inline"><input type="checkbox" id="um-suspended" /> Suspend User Access (Ban + Block)</label>
-        </div>
-        <div id="um-extra-meta" class="muted small" style="grid-column:1 / -1;"></div>
-        <div id="um-error" class="error-banner hidden" style="grid-column:1 / -1;margin:0;"></div>
-        <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;gap:10px;">
-          <button type="submit" class="btn btn-primary">Save User</button>
-        </div>
+        <div id="user-form-error" class="error-banner hidden"></div>
+        <button type="submit" class="btn btn-primary">Save User</button>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: USER DETAILS -->
+  <div id="user-details-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="card-header">
+        <h3 id="details-modal-title">User Details</h3>
+        <button type="button" class="btn btn-ghost" id="close-details-modal">Close</button>
+      </div>
+      <pre id="user-details-json" class="console-terminal" style="max-height:480px;"></pre>
     </div>
   </div>
 
